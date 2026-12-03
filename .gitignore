@@ -1,0 +1,15 @@
+/.temp/
+/.venv/
+/build/
+/dist/
+/commit-window.png
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.msi
+*.obj
+*.lib
+*.exp
+*.wixobj
+*.wixpdb

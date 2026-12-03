@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="SVN Work" Language="2052" Codepage="936" Version="1.0.2" Manufacturer="SvnCommit" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="2052" SummaryCodepage="936"/>
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本。"/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER"/>
+    <UI><UIRef Id="WixUI_InstallDir"/>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="5">NOT Installed</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="5">1</Publish>
+    </UI>
+    <Directory Id="TARGETDIR" Name="SourceDir"><Directory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="SvnCommit">
+      <Component Id="Client" Guid="62334875-26EB-4028-8E18-E9CA84FF7C18" Win64="yes">
+        <File Id="App" Source="$(var.Payload)\SvnCommit.exe" KeyPath="yes"/>
+      </Component>
+      <Component Id="Menu" Guid="03B19DF5-78BA-4494-9756-14818BB1E191" Win64="yes">
+        <File Id="Dll" Source="$(var.Payload)\SvnCommitMenu.dll" KeyPath="yes"/>
+        <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{A56D00C8-6AB2-479A-B4DE-735E6192E734}\InprocServer32">
+          <RegistryValue Type="string" Value="[#Dll]"/>
+          <RegistryValue Name="ThreadingModel" Type="string" Value="Apartment"/>
+        </RegistryKey>
+        <RegistryValue Root="HKLM" Key="Software\Classes\*\shellex\ContextMenuHandlers\SvnCommitLocalIgnore" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shellex\ContextMenuHandlers\SvnCommitLocalIgnore" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shellex\ContextMenuHandlers\SvnCommitLocalIgnore" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+      </Component>
+    </Directory></Directory></Directory>
+    <Feature Id="Main" Title="SVN Work" Level="1"><ComponentRef Id="Client"/><ComponentRef Id="Menu"/></Feature>
+  </Product>
+</Wix>
