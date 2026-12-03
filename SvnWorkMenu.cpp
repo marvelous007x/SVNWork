@@ -15,6 +15,10 @@ fs::path commitTarget(IShellItem* item) {
         return {};
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(raw, CoTaskMemFree);
     fs::path target(name.get());
+    for (const auto& part : target) {
+        if (_wcsicmp(part.c_str(), L".svn") == 0 || _wcsicmp(part.c_str(), L"_svn") == 0)
+            return {};
+    }
     DWORD attr = GetFileAttributesW(target.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES)
         return {};
@@ -27,6 +31,36 @@ fs::path commitTarget(IShellItem* item) {
             break;
     }
     return {};
+}
+
+bool isVersioned(const fs::path& target) {
+    wchar_t proc[32768];
+    DWORD size = sizeof(proc);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\TortoiseSVN", L"ProcPath",
+                     RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY,
+                     nullptr, proc, &size) != ERROR_SUCCESS)
+        return false;
+    const auto bin = fs::path(proc).parent_path();
+    const auto svn = bin / L"svn.exe";
+    if (!svn.is_absolute())
+        return false;
+
+    // The working-copy query is local and depth-empty, including for directories.
+    auto command = L"\"" + svn.wstring() + L"\" info --non-interactive --depth empty -- \"" +
+                   target.wstring() + L"@\"";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(svn.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, bin.c_str(), &startup, &process))
+        return false;
+    CloseHandle(process.hThread);
+    DWORD exitCode = 1;
+    if (WaitForSingleObject(process.hProcess, 750) == WAIT_OBJECT_0)
+        GetExitCodeProcess(process.hProcess, &exitCode);
+    else
+        TerminateProcess(process.hProcess, 1);
+    CloseHandle(process.hProcess);
+    return exitCode == 0;
 }
 
 class ShellModule : public ATL::CAtlDllModuleT<ShellModule> {};
@@ -81,14 +115,16 @@ public:
         return S_OK;
     } catch (...) { return E_FAIL; }
 
-    STDMETHOD(QueryContextMenu)(HMENU menu, UINT index, UINT first, UINT last, UINT flags) override {
+    STDMETHOD(QueryContextMenu)(HMENU menu, UINT index, UINT first, UINT last, UINT flags) override try {
         if (target.empty() || first > last || (flags & (CMF_DEFAULTONLY | CMF_NOVERBS)))
             return S_OK;
+        if (!isVersioned(target))
+            return S_OK;
         if (!InsertMenuW(menu, commitMenuPosition(menu, index), MF_BYPOSITION | MF_STRING,
-                         first, L"SVN Work - Commit (.svnignore)"))
+                         first, L"SVN-Commit..."))
             return E_FAIL;
         return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 1);
-    }
+    } catch (...) { return E_FAIL; }
 
     STDMETHOD(GetCommandString)(UINT_PTR id, UINT flags, UINT*, LPSTR out, UINT length) override {
         if (id != 0) return E_INVALIDARG;
@@ -108,6 +144,7 @@ public:
         } else {
             if (_stricmp(info->lpVerb, verb)) return E_INVALIDARG;
         }
+        if (!isVersioned(target)) return E_INVALIDARG;
         std::wstring module(32768, L'\0');
         DWORD n = GetModuleFileNameW(ATL::_AtlBaseModule.GetModuleInstance(), module.data(), static_cast<DWORD>(module.size()));
         if (!n || n >= module.size()) return E_FAIL;
