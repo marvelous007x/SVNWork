@@ -6,7 +6,9 @@ Windows 上的 SVN 提交工具。它提供独立的资源管理器右键菜单 
 
 在 SVN 工作副本内打开提交窗口，填写提交说明并勾选要提交的变更。双击文件可用 TortoiseSVN 查看差异。双击未跟踪目录可先添加目录，再单独勾选其中的文件。
 
-工作副本根目录的 `.svnignore` 支持 Git 风格的忽略规则，对已跟踪和未跟踪文件都生效。规则文件本身也会从提交列表中隐藏。可在窗口中编辑规则。
+可在 Windows 的“应用和功能”中卸载 SVN Work。卸载时会显示配置目录 `%LOCALAPPDATA%\SVN Work`，并提供删除本地配置的选项。默认保留配置。
+
+可在提交窗口中编辑 Git 风格的忽略规则。规则保存在工作副本的 `.svn/.svnignore`，对已跟踪和未跟踪文件都生效。如果新路径还没有规则文件，会读取工作副本根目录原有的 `.svnignore`。
 
 ```gitignore
 /Config/local.json
@@ -20,17 +22,11 @@ Windows 上的 SVN 提交工具。它提供独立的资源管理器右键菜单 
 
 ```powershell
 python -m pip install pathspec
-python svn_commit.pyw "C:\path\to\working-copy"
+python SvnWork.pyw "C:\path\to\working-copy"
 ```
 
-## 构建与测试
+## 构建
 
-- `svn_commit.pyw` 是提交窗口和 SVN 操作逻辑，可用 PyInstaller 打包为 `SvnCommit.exe`。
-- `SvnCommitMenu.cpp` 是资源管理器右键扩展，文件开头给出了 MSVC x64 和 ATL 的构建命令。
-- `installer.wxs` 是 WiX Toolset 3 的 x64 MSI 配置，`Payload` 指向存放 `SvnCommit.exe` 和 `SvnCommitMenu.dll` 的目录。
-
-确保 `svn` 和 `svnadmin` 在 PATH 中，再运行回归测试。测试会使用本地临时 SVN 仓库。
-
-```powershell
-python tests/regression.py
-```
+- `SvnWork.pyw` 是提交窗口和 SVN 操作逻辑，可用 PyInstaller 打包为 `SvnWork.exe`。
+- `SvnWorkMenu.cpp` 是资源管理器右键扩展，文件开头给出了 MSVC x64 和 ATL 的构建命令。
+- `installer.wxs` 是 WiX Toolset 3 的 x64 MSI 配置，`Payload` 指向存放 `SvnWork.exe` 和 `SvnWorkMenu.dll` 的目录，链接时使用 `-cultures:en-US`。

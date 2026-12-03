@@ -1,5 +1,5 @@
 // Build from an x64 Native Tools prompt with MSVC and ATL:
-// cl /EHsc /std:c++17 /O2 /MT /LD /D_WINDLL /utf-8 SvnCommitMenu.cpp /link /EXPORT:DllCanUnloadNow /EXPORT:DllGetClassObject shell32.lib ole32.lib user32.lib advapi32.lib
+// cl /EHsc /std:c++17 /O2 /MT /LD /D_WINDLL /utf-8 SvnWorkMenu.cpp /link /EXPORT:DllCanUnloadNow /EXPORT:DllGetClassObject shell32.lib ole32.lib user32.lib advapi32.lib
 #include <atlbase.h>
 #include <atlcom.h>
 #include <shlobj.h>
@@ -9,7 +9,7 @@
 
 namespace fs = std::filesystem;
 
-fs::path workingCopy(IShellItem* item, fs::path& selected) {
+fs::path workingCopy(IShellItem* item) {
     PWSTR raw = nullptr;
     if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw)))
         return {};
@@ -18,7 +18,6 @@ fs::path workingCopy(IShellItem* item, fs::path& selected) {
     DWORD attr = GetFileAttributesW(dir.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES)
         return {};
-    selected = dir;
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
         dir = dir.parent_path();
     for (; !dir.empty(); dir = dir.parent_path()) {
@@ -34,30 +33,33 @@ fs::path workingCopy(IShellItem* item, fs::path& selected) {
 class ShellModule : public ATL::CAtlDllModuleT<ShellModule> {};
 ShellModule shellModule;
 
-fs::path tortoiseProc() {
-    wchar_t path[32768];
-    DWORD size = sizeof(path);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"Software\\TortoiseSVN", L"ProcPath",
-                     RRF_RT_REG_SZ, nullptr, path, &size) != ERROR_SUCCESS)
-        return {};
-    DWORD attr = GetFileAttributesW(path);
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) ? fs::path(path) : fs::path();
+constexpr char verb[] = "SvnWorkLocalIgnore";
+constexpr wchar_t wideVerb[] = L"SvnWorkLocalIgnore";
+
+UINT commitMenuPosition(HMENU menu, UINT fallback) {
+    const int count = GetMenuItemCount(menu);
+    for (int position = 0; position < count; ++position) {
+        wchar_t title[64]{};
+        MENUITEMINFOW item{sizeof(item)};
+        item.fMask = MIIM_SUBMENU | MIIM_STRING;
+        item.dwTypeData = title;
+        item.cch = ARRAYSIZE(title);
+        if (GetMenuItemInfoW(menu, position, TRUE, &item) && item.hSubMenu &&
+            (lstrcmpiW(title, L"TortoiseSVN") == 0 || lstrcmpiW(title, L"&TortoiseSVN") == 0))
+            return position + 1;
+    }
+    return fallback;
 }
 
-constexpr const char* verbs[] = {"SvnCommitLocalIgnore", "SvnCommitTortoise"};
-constexpr const wchar_t* wideVerbs[] = {L"SvnCommitLocalIgnore", L"SvnCommitTortoise"};
-
-class ATL_NO_VTABLE __declspec(uuid("A56D00C8-6AB2-479A-B4DE-735E6192E734")) CommitMenu :
+class ATL_NO_VTABLE __declspec(uuid("A56D00C8-6AB2-479A-B4DE-735E6192E734")) SvnWorkMenu :
     public ATL::CComObjectRootEx<ATL::CComSingleThreadModel>,
-    public ATL::CComCoClass<CommitMenu, &__uuidof(CommitMenu)>,
+    public ATL::CComCoClass<SvnWorkMenu, &__uuidof(SvnWorkMenu)>,
     public IShellExtInit, public IContextMenu {
     fs::path root;
-    fs::path selected;
-    fs::path tortoise;
 public:
     DECLARE_NO_REGISTRY()
-    DECLARE_NOT_AGGREGATABLE(CommitMenu)
-    BEGIN_COM_MAP(CommitMenu)
+    DECLARE_NOT_AGGREGATABLE(SvnWorkMenu)
+    BEGIN_COM_MAP(SvnWorkMenu)
         COM_INTERFACE_ENTRY(IShellExtInit)
         COM_INTERFACE_ENTRY(IContextMenu)
     END_COM_MAP()
@@ -76,26 +78,23 @@ public:
             HRESULT hr = SHCreateItemFromIDList(folder, IID_PPV_ARGS(&item));
             if (FAILED(hr)) return hr;
         }
-        if (item) root = workingCopy(item, selected);
-        if (!root.empty()) tortoise = tortoiseProc();
+        if (item) root = workingCopy(item);
         return S_OK;
     } catch (...) { return E_FAIL; }
 
     STDMETHOD(QueryContextMenu)(HMENU menu, UINT index, UINT first, UINT last, UINT flags) override {
         if (root.empty() || first > last || (flags & (CMF_DEFAULTONLY | CMF_NOVERBS)))
             return S_OK;
-        if (!InsertMenuW(menu, index, MF_BYPOSITION | MF_STRING, first, L"SVN Work - Commit (.svnignore)"))
+        if (!InsertMenuW(menu, commitMenuPosition(menu, index), MF_BYPOSITION | MF_STRING,
+                         first, L"SVN Work - Commit (.svnignore)"))
             return E_FAIL;
-        if (!tortoise.empty() && first < last &&
-            InsertMenuW(menu, index, MF_BYPOSITION | MF_STRING, first + 1, L"SVN Commit..."))
-            return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 2);
         return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 1);
     }
 
     STDMETHOD(GetCommandString)(UINT_PTR id, UINT flags, UINT*, LPSTR out, UINT length) override {
-        if (id > 1 || (id == 1 && tortoise.empty())) return E_INVALIDARG;
-        if (flags == GCS_VERBW) return StringCchCopyW(reinterpret_cast<LPWSTR>(out), length, wideVerbs[id]);
-        if (flags == GCS_VERBA) return StringCchCopyA(out, length, verbs[id]);
+        if (id != 0) return E_INVALIDARG;
+        if (flags == GCS_VERBW) return StringCchCopyW(reinterpret_cast<LPWSTR>(out), length, wideVerb);
+        if (flags == GCS_VERBA) return StringCchCopyA(out, length, verb);
         if (flags == GCS_VALIDATEW || flags == GCS_VALIDATEA) return S_OK;
         return E_NOTIMPL;
     }
@@ -103,26 +102,22 @@ public:
     STDMETHOD(InvokeCommand)(LPCMINVOKECOMMANDINFO info) override try {
         if (!info || root.empty()) return E_INVALIDARG;
         auto ex = reinterpret_cast<const CMINVOKECOMMANDINFOEX*>(info);
-        ULONG_PTR id;
         if (info->cbSize >= sizeof(*ex) && (info->fMask & CMIC_MASK_UNICODE) && !IS_INTRESOURCE(ex->lpVerbW)) {
-            for (id = 0; id < 2 && _wcsicmp(ex->lpVerbW, wideVerbs[id]); ++id) {}
+            if (_wcsicmp(ex->lpVerbW, wideVerb)) return E_INVALIDARG;
         } else if (IS_INTRESOURCE(info->lpVerb)) {
-            id = reinterpret_cast<ULONG_PTR>(info->lpVerb);
+            if (info->lpVerb != MAKEINTRESOURCEA(0)) return E_INVALIDARG;
         } else {
-            for (id = 0; id < 2 && _stricmp(info->lpVerb, verbs[id]); ++id) {}
+            if (_stricmp(info->lpVerb, verb)) return E_INVALIDARG;
         }
-        if (id > 1 || (id == 1 && tortoise.empty())) return E_INVALIDARG;
         std::wstring module(32768, L'\0');
         DWORD n = GetModuleFileNameW(ATL::_AtlBaseModule.GetModuleInstance(), module.data(), static_cast<DWORD>(module.size()));
         if (!n || n >= module.size()) return E_FAIL;
         module.resize(n);
         auto folder = fs::path(module).parent_path();
-        bool native = id == 1;
-        auto exe = native ? tortoise : folder / L"SvnCommit.exe";
-        auto subject = native ? selected : root;
+        auto exe = folder / L"SvnWork.exe";
+        auto subject = root;
         if (!subject.has_filename()) subject /= L".";
-        auto args = L"\"" + exe.wstring() + (native ? L"\" /command:commit /path:\"" : L"\" \"")
-                    + subject.wstring() + L"\"";
+        auto args = L"\"" + exe.wstring() + L"\" \"" + subject.wstring() + L"\"";
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION process{};
         if (!CreateProcessW(exe.c_str(), args.data(), nullptr, nullptr, FALSE, 0, nullptr, folder.c_str(), &si, &process))
@@ -132,7 +127,7 @@ public:
         return S_OK;
     } catch (...) { return E_FAIL; }
 };
-OBJECT_ENTRY_AUTO(__uuidof(CommitMenu), CommitMenu)
+OBJECT_ENTRY_AUTO(__uuidof(SvnWorkMenu), SvnWorkMenu)
 extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD why, LPVOID reserved) {
     return shellModule.DllMain(why, reserved);
 }

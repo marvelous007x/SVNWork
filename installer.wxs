@@ -1,27 +1,63 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="SVN Work" Language="2052" Codepage="936" Version="1.0.2" Manufacturer="SvnCommit" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
-    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="2052" SummaryCodepage="936"/>
-    <MajorUpgrade DowngradeErrorMessage="已安装更新版本。"/>
+  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.0.3" Manufacturer="SvnWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="1033" SummaryCodepage="1252"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed."/>
     <MediaTemplate EmbedCab="yes"/>
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER"/>
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1"/>
+    <CustomAction Id="DeleteUserSettings" Directory="System64Folder" Execute="immediate" Return="check"
+      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;$p=$env:LOCALAPPDATA+'\SVN Work\settings.json';if(Test-Path -LiteralPath $p -PathType Leaf){Remove-Item -LiteralPath $p -ErrorAction Stop}&quot;"/>
     <UI><UIRef Id="WixUI_InstallDir"/>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="5">NOT Installed</Publish>
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="5">1</Publish>
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="UninstallChoiceDlg" Order="5">1</Publish>
+      <Dialog Id="UninstallChoiceDlg" Width="370" Height="270" Title="Remove SVN Work" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="20" Y="18" Width="330" Height="24" Transparent="yes" Text="{\WixUI_Font_Title}Remove SVN Work"/>
+        <Control Id="Location" Type="Text" X="20" Y="58" Width="330" Height="50" Text="Local settings directory: [LocalAppDataFolder]SVN Work"/>
+        <Control Id="DeleteSettings" Type="CheckBox" X="20" Y="118" Width="330" Height="20" Property="SVNWORK_DELETE_SETTINGS" CheckBoxValue="1" Text="Delete my SVN Work settings"/>
+        <Control Id="Remove" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Remove">
+          <Publish Event="Remove" Value="All" Order="1">1</Publish>
+          <Publish Property="REMOVE" Value="ALL" Order="2">1</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="3">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="300" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+      </Dialog>
     </UI>
-    <Directory Id="TARGETDIR" Name="SourceDir"><Directory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="SvnCommit">
-      <Component Id="Client" Guid="62334875-26EB-4028-8E18-E9CA84FF7C18" Win64="yes">
-        <File Id="App" Source="$(var.Payload)\SvnCommit.exe" KeyPath="yes"/>
+    <InstallUISequence>
+      <Show Dialog="UninstallChoiceDlg" Before="MaintenanceWelcomeDlg">Installed AND SVNWORK_UNINSTALL</Show>
+      <Show Dialog="MaintenanceWelcomeDlg" Before="ResumeDlg">Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH AND NOT SVNWORK_UNINSTALL</Show>
+      <Custom Action="DeleteUserSettings" After="ExecuteAction">Installed AND REMOVE~="ALL" AND SVNWORK_DELETE_SETTINGS = "1"</Custom>
+    </InstallUISequence>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder"/>
+      <Directory Id="System64Folder"/>
+      <Directory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="SvnWork">
+      <Component Id="Client" Guid="309F827B-863E-4E75-A21E-8450A2635CBB" Win64="yes">
+        <File Id="App" Source="$(var.Payload)\SvnWork.exe" KeyPath="yes"/>
+        <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\SVN Work">
+          <RegistryValue Name="DisplayName" Type="string" Value="[ProductName]"/>
+          <RegistryValue Name="DisplayVersion" Type="string" Value="[ProductVersion]"/>
+          <RegistryValue Name="Publisher" Type="string" Value="[Manufacturer]"/>
+          <RegistryValue Name="DisplayIcon" Type="string" Value="[#App]"/>
+          <RegistryValue Name="InstallLocation" Type="string" Value="[INSTALLFOLDER]"/>
+          <RegistryValue Name="UninstallString" Type="string" Value="&quot;[System64Folder]msiexec.exe&quot; /i [ProductCode] SVNWORK_UNINSTALL=1 /qf"/>
+          <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[System64Folder]msiexec.exe&quot; /x [ProductCode] /qn"/>
+          <RegistryValue Name="NoModify" Type="integer" Value="1"/>
+          <RegistryValue Name="NoRepair" Type="integer" Value="1"/>
+        </RegistryKey>
       </Component>
-      <Component Id="Menu" Guid="03B19DF5-78BA-4494-9756-14818BB1E191" Win64="yes">
-        <File Id="Dll" Source="$(var.Payload)\SvnCommitMenu.dll" KeyPath="yes"/>
+      <Component Id="Menu" Guid="2DCEBFA8-1230-4D82-B5F8-AEFAA7F077D8" Win64="yes">
+        <File Id="Dll" Source="$(var.Payload)\SvnWorkMenu.dll" KeyPath="yes"/>
         <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{A56D00C8-6AB2-479A-B4DE-735E6192E734}\InprocServer32">
           <RegistryValue Type="string" Value="[#Dll]"/>
           <RegistryValue Name="ThreadingModel" Type="string" Value="Apartment"/>
         </RegistryKey>
-        <RegistryValue Root="HKLM" Key="Software\Classes\*\shellex\ContextMenuHandlers\SvnCommitLocalIgnore" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
-        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shellex\ContextMenuHandlers\SvnCommitLocalIgnore" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
-        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shellex\ContextMenuHandlers\SvnCommitLocalIgnore" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\*\shellex\ContextMenuHandlers\TortoiseSVN.SvnWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shellex\ContextMenuHandlers\TortoiseSVN.SvnWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shellex\ContextMenuHandlers\TortoiseSVN.SvnWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
       </Component>
     </Directory></Directory></Directory>
     <Feature Id="Main" Title="SVN Work" Level="1"><ComponentRef Id="Client"/><ComponentRef Id="Menu"/></Feature>

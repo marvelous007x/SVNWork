@@ -1,4 +1,5 @@
 /.temp/
+/tests/
 /.venv/
 /build/
 /dist/
