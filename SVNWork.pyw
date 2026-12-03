@@ -1,4 +1,4 @@
-"""SVN Work. Requires Python 3.10+, Tk, svn and Git for ignore rules."""
+"""SVN Work. Requires Python 3.10+, Tk, SVN and Git for ignore rules."""
 from configparser import ConfigParser
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
@@ -23,8 +23,9 @@ from xml.etree import ElementTree as ET
 
 
 APP_NAME = "SVN Work"
+RULES_NAME = ".svnignore"
 LANGUAGE = "en"
-_ = gettext.translation("svnwork", localedir=Path(__file__).resolve().parent / "locale",
+_ = gettext.translation("SVNWork", localedir=Path(__file__).resolve().parent / "locale",
                         languages=[LANGUAGE], fallback=True).gettext
 
 
@@ -35,6 +36,10 @@ def decode(data):
         except UnicodeDecodeError:
             pass
     return data.decode(errors="replace")
+
+
+def svn_error_text(data):
+    return re.sub(r"(?m)^svn:", "SVN:", decode(data)).strip()
 
 
 def svn(root, *args, on_output=None):
@@ -52,7 +57,7 @@ def svn(root, *args, on_output=None):
                     on_output(decode(line).rstrip("\r\n"))
                 returncode = process.wait()
             errors.seek(0)
-            error = decode(errors.read()).strip()
+            error = svn_error_text(errors.read())
         if returncode:
             raise RuntimeError(error or _("The SVN command failed."))
         if error:
@@ -60,7 +65,7 @@ def svn(root, *args, on_output=None):
         return bytes(output)
     result = subprocess.run(command, capture_output=True, **options)
     if result.returncode:
-        raise RuntimeError(decode(result.stderr).strip() or _("The SVN command failed."))
+        raise RuntimeError(svn_error_text(result.stderr) or _("The SVN command failed."))
     return result.stdout
 
 
@@ -86,7 +91,7 @@ def open_tortoise_diff(path, unversioned):
     command = f'"{proc}" /command:diff /path:"{path}"'
     if unversioned:
         # An external viewer can outlive TortoiseProc. Keep a reusable empty baseline.
-        empty = Path(tempfile.gettempdir()) / "SvnWork" / "empty-base"
+        empty = Path(tempfile.gettempdir()) / "SVNWork" / "empty-base"
         empty.parent.mkdir(exist_ok=True)
         empty.touch(exist_ok=True)
         command += f' /path2:"{empty}"'
@@ -101,19 +106,20 @@ def project(directory):
             break
     entry = ET.fromstring(svn(directory, "info", "--xml", ".")).find("entry")
     root = Path(entry.findtext("wc-info/wcroot-abspath"))
-    return root, root / ".svn" / ".svnignore"
+    return root, root / ".svn" / RULES_NAME
 
 
 def rules_text(file):
     try:
         return file.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
-        if file.parent.name == ".svn":
-            legacy = file.parent.parent / file.name
-            try:
-                return legacy.read_text(encoding="utf-8-sig")
-            except FileNotFoundError:
-                pass
+        if file.parent.name.casefold() == ".svn":
+            working_copy = file.parent.parent
+            for legacy in (file.with_name(".SVNignore"), working_copy / file.name, working_copy / ".SVNignore"):
+                try:
+                    return legacy.read_text(encoding="utf-8-sig")
+                except FileNotFoundError:
+                    pass
     return ""
 
 
@@ -137,7 +143,7 @@ def git_ignore_matcher(text):
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_FLUSH="1")
     options = dict(env=env, creationflags=subprocess.CREATE_NO_WINDOW)
-    with tempfile.TemporaryDirectory(prefix="svnwork-ignore-") as scratch, tempfile.TemporaryFile() as errors:
+    with tempfile.TemporaryDirectory(prefix="SVNWork-ignore-") as scratch, tempfile.TemporaryFile() as errors:
         base = Path(scratch)
         repo = base / "repo"
         tree = base / "tree"
@@ -323,7 +329,7 @@ def scan_changes(root, ignored, *, scope="."):
     for entry in sorted(entries, key=lambda e: len(Path(e.get("path")).parts)):
         raw = entry.get("path")
         entry_path = Path(raw)
-        if entry_path == Path(".svnignore") or any(part.casefold() in {".svn", "_svn"} for part in entry_path.parts):
+        if entry_path == Path(RULES_NAME) or any(part.casefold() in {".svn", "_svn"} for part in entry_path.parts):
             continue
         path = entry_path.as_posix()
         if path in rows:
@@ -1030,7 +1036,7 @@ class Window:
         editor.title(_("Project ignore rules (.svnignore)"))
         editor.transient(self.app)
         editor.grab_set()
-        ttk.Label(editor, text=_("Rules are saved in .svn/.svnignore in the working copy.\n"
+        ttk.Label(editor, text=_("Rules are saved as .svnignore in the working copy's SVN metadata folder.\n"
                                  "They apply to versioned and unversioned files.\n"
                                  "Patterns use Git syntax. Use /2/ for the root's 2 folder, or 2/ for any 2 folder."),
                   padding=8).pack(anchor="w")

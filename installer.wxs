@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.0.13" Manufacturer="SvnWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
+  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.0.15" Manufacturer="SVNWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="1033" SummaryCodepage="1252"/>
     <MajorUpgrade DowngradeErrorMessage="A newer version is already installed."/>
     <MediaTemplate EmbedCab="yes"/>
@@ -40,9 +40,9 @@
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder"/>
       <Directory Id="System64Folder"/>
-      <Directory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="SvnWork">
+      <Directory Id="ProgramFiles64Folder"><Directory Id="INSTALLFOLDER" Name="SVNWork">
       <Component Id="Client" Guid="309F827B-863E-4E75-A21E-8450A2635CBB" Win64="yes">
-        <File Id="App" Source="$(var.Payload)\SvnWork.exe" KeyPath="yes"/>
+        <File Id="App" Source="$(var.Payload)\SVNWork.exe" KeyPath="yes"/>
         <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\SVN Work">
           <RegistryValue Name="DisplayName" Type="string" Value="[ProductName]"/>
           <RegistryValue Name="DisplayVersion" Type="string" Value="[ProductVersion]"/>
@@ -56,14 +56,14 @@
         </RegistryKey>
       </Component>
       <Component Id="Menu" Guid="2DCEBFA8-1230-4D82-B5F8-AEFAA7F077D8" Win64="yes">
-        <File Id="Dll" Source="$(var.Payload)\SvnWorkMenu.dll" KeyPath="yes"/>
+        <File Id="Dll" Source="$(var.Payload)\SVNWorkMenu.dll" KeyPath="yes"/>
         <RegistryKey Root="HKLM" Key="Software\Classes\CLSID\{A56D00C8-6AB2-479A-B4DE-735E6192E734}\InprocServer32">
           <RegistryValue Type="string" Value="[#Dll]"/>
           <RegistryValue Name="ThreadingModel" Type="string" Value="Apartment"/>
         </RegistryKey>
-        <RegistryValue Root="HKLM" Key="Software\Classes\*\shellex\ContextMenuHandlers\TortoiseSVN.SvnWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
-        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shellex\ContextMenuHandlers\TortoiseSVN.SvnWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
-        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shellex\ContextMenuHandlers\TortoiseSVN.SvnWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\*\shellex\ContextMenuHandlers\TortoiseSVN.SVNWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\shellex\ContextMenuHandlers\TortoiseSVN.SVNWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
+        <RegistryValue Root="HKLM" Key="Software\Classes\Directory\Background\shellex\ContextMenuHandlers\TortoiseSVN.SVNWork" Type="string" Value="{A56D00C8-6AB2-479A-B4DE-735E6192E734}"/>
       </Component>
     </Directory></Directory></Directory>
     <Feature Id="Main" Title="SVN Work" Level="1"><ComponentRef Id="Client"/><ComponentRef Id="Menu"/></Feature>

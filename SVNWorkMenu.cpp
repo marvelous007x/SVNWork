@@ -1,5 +1,5 @@
 // Build from an x64 Native Tools prompt with MSVC and ATL:
-// cl /EHsc /std:c++17 /O2 /MT /LD /D_WINDLL /utf-8 SvnWorkMenu.cpp /link /EXPORT:DllCanUnloadNow /EXPORT:DllGetClassObject shell32.lib ole32.lib user32.lib advapi32.lib
+// cl /EHsc /std:c++17 /O2 /MT /LD /D_WINDLL /utf-8 SVNWorkMenu.cpp /link /EXPORT:DllCanUnloadNow /EXPORT:DllGetClassObject shell32.lib ole32.lib user32.lib advapi32.lib
 #include <atlbase.h>
 #include <atlcom.h>
 #include <shlobj.h>
@@ -66,8 +66,8 @@ bool isVersioned(const fs::path& target) {
 class ShellModule : public ATL::CAtlDllModuleT<ShellModule> {};
 ShellModule shellModule;
 
-constexpr char verb[] = "SvnWorkLocalIgnore";
-constexpr wchar_t wideVerb[] = L"SvnWorkLocalIgnore";
+constexpr char verb[] = "SVNWorkLocalIgnore";
+constexpr wchar_t wideVerb[] = L"SVNWorkLocalIgnore";
 
 UINT commitMenuPosition(HMENU menu, UINT fallback) {
     const int count = GetMenuItemCount(menu);
@@ -84,15 +84,15 @@ UINT commitMenuPosition(HMENU menu, UINT fallback) {
     return fallback;
 }
 
-class ATL_NO_VTABLE __declspec(uuid("A56D00C8-6AB2-479A-B4DE-735E6192E734")) SvnWorkMenu :
+class ATL_NO_VTABLE __declspec(uuid("A56D00C8-6AB2-479A-B4DE-735E6192E734")) SVNWorkMenu :
     public ATL::CComObjectRootEx<ATL::CComSingleThreadModel>,
-    public ATL::CComCoClass<SvnWorkMenu, &__uuidof(SvnWorkMenu)>,
+    public ATL::CComCoClass<SVNWorkMenu, &__uuidof(SVNWorkMenu)>,
     public IShellExtInit, public IContextMenu {
     fs::path target;
 public:
     DECLARE_NO_REGISTRY()
-    DECLARE_NOT_AGGREGATABLE(SvnWorkMenu)
-    BEGIN_COM_MAP(SvnWorkMenu)
+    DECLARE_NOT_AGGREGATABLE(SVNWorkMenu)
+    BEGIN_COM_MAP(SVNWorkMenu)
         COM_INTERFACE_ENTRY(IShellExtInit)
         COM_INTERFACE_ENTRY(IContextMenu)
     END_COM_MAP()
@@ -150,7 +150,7 @@ public:
         if (!n || n >= module.size()) return E_FAIL;
         module.resize(n);
         auto folder = fs::path(module).parent_path();
-        auto exe = folder / L"SvnWork.exe";
+        auto exe = folder / L"SVNWork.exe";
         auto subject = target;
         if (!subject.has_filename()) subject /= L".";
         auto args = L"\"" + exe.wstring() + L"\" \"" + subject.wstring() + L"\"";
@@ -163,7 +163,7 @@ public:
         return S_OK;
     } catch (...) { return E_FAIL; }
 };
-OBJECT_ENTRY_AUTO(__uuidof(SvnWorkMenu), SvnWorkMenu)
+OBJECT_ENTRY_AUTO(__uuidof(SVNWorkMenu), SVNWorkMenu)
 extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD why, LPVOID reserved) {
     return shellModule.DllMain(why, reserved);
 }
