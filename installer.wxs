@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.0.3" Manufacturer="SvnWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
+  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.0.5" Manufacturer="SvnWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="1033" SummaryCodepage="1252"/>
     <MajorUpgrade DowngradeErrorMessage="A newer version is already installed."/>
     <MediaTemplate EmbedCab="yes"/>
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER"/>
     <Property Id="ARPSYSTEMCOMPONENT" Value="1"/>
+    <Property Id="PREVIOUSINSTALLFOLDER">
+      <ComponentSearch Id="InstalledClientDirectory" Guid="309F827B-863E-4E75-A21E-8450A2635CBB" Type="file"/>
+    </Property>
+    <SetProperty Id="INSTALLFOLDER" Value="[PREVIOUSINSTALLFOLDER]" Before="CostFinalize" Sequence="both">
+      NOT Installed AND NOT INSTALLFOLDER AND PREVIOUSINSTALLFOLDER
+    </SetProperty>
     <CustomAction Id="DeleteUserSettings" Directory="System64Folder" Execute="immediate" Return="check"
       ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;$p=$env:LOCALAPPDATA+'\SVN Work\settings.json';if(Test-Path -LiteralPath $p -PathType Leaf){Remove-Item -LiteralPath $p -ErrorAction Stop}&quot;"/>
     <UI><UIRef Id="WixUI_InstallDir"/>

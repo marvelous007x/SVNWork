@@ -9,21 +9,20 @@
 
 namespace fs = std::filesystem;
 
-fs::path workingCopy(IShellItem* item) {
+fs::path commitTarget(IShellItem* item) {
     PWSTR raw = nullptr;
     if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw)))
         return {};
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(raw, CoTaskMemFree);
-    fs::path dir(name.get());
-    DWORD attr = GetFileAttributesW(dir.c_str());
+    fs::path target(name.get());
+    DWORD attr = GetFileAttributesW(target.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES)
         return {};
-    if (!(attr & FILE_ATTRIBUTE_DIRECTORY))
-        dir = dir.parent_path();
+    fs::path dir = (attr & FILE_ATTRIBUTE_DIRECTORY) ? target : target.parent_path();
     for (; !dir.empty(); dir = dir.parent_path()) {
         DWORD marker = GetFileAttributesW((dir / L".svn" / L"wc.db").c_str());
         if (marker != INVALID_FILE_ATTRIBUTES && !(marker & FILE_ATTRIBUTE_DIRECTORY))
-            return dir;
+            return target;
         if (dir == dir.root_path())
             break;
     }
@@ -55,7 +54,7 @@ class ATL_NO_VTABLE __declspec(uuid("A56D00C8-6AB2-479A-B4DE-735E6192E734")) Svn
     public ATL::CComObjectRootEx<ATL::CComSingleThreadModel>,
     public ATL::CComCoClass<SvnWorkMenu, &__uuidof(SvnWorkMenu)>,
     public IShellExtInit, public IContextMenu {
-    fs::path root;
+    fs::path target;
 public:
     DECLARE_NO_REGISTRY()
     DECLARE_NOT_AGGREGATABLE(SvnWorkMenu)
@@ -64,7 +63,7 @@ public:
         COM_INTERFACE_ENTRY(IContextMenu)
     END_COM_MAP()
     STDMETHOD(Initialize)(PCIDLIST_ABSOLUTE folder, IDataObject* data, HKEY) override try {
-        root.clear();
+        target.clear();
         ATL::CComPtr<IShellItem> item;
         if (data) {
             ATL::CComPtr<IShellItemArray> items;
@@ -78,12 +77,12 @@ public:
             HRESULT hr = SHCreateItemFromIDList(folder, IID_PPV_ARGS(&item));
             if (FAILED(hr)) return hr;
         }
-        if (item) root = workingCopy(item);
+        if (item) target = commitTarget(item);
         return S_OK;
     } catch (...) { return E_FAIL; }
 
     STDMETHOD(QueryContextMenu)(HMENU menu, UINT index, UINT first, UINT last, UINT flags) override {
-        if (root.empty() || first > last || (flags & (CMF_DEFAULTONLY | CMF_NOVERBS)))
+        if (target.empty() || first > last || (flags & (CMF_DEFAULTONLY | CMF_NOVERBS)))
             return S_OK;
         if (!InsertMenuW(menu, commitMenuPosition(menu, index), MF_BYPOSITION | MF_STRING,
                          first, L"SVN Work - Commit (.svnignore)"))
@@ -100,7 +99,7 @@ public:
     }
 
     STDMETHOD(InvokeCommand)(LPCMINVOKECOMMANDINFO info) override try {
-        if (!info || root.empty()) return E_INVALIDARG;
+        if (!info || target.empty()) return E_INVALIDARG;
         auto ex = reinterpret_cast<const CMINVOKECOMMANDINFOEX*>(info);
         if (info->cbSize >= sizeof(*ex) && (info->fMask & CMIC_MASK_UNICODE) && !IS_INTRESOURCE(ex->lpVerbW)) {
             if (_wcsicmp(ex->lpVerbW, wideVerb)) return E_INVALIDARG;
@@ -115,7 +114,7 @@ public:
         module.resize(n);
         auto folder = fs::path(module).parent_path();
         auto exe = folder / L"SvnWork.exe";
-        auto subject = root;
+        auto subject = target;
         if (!subject.has_filename()) subject /= L".";
         auto args = L"\"" + exe.wstring() + L"\" \"" + subject.wstring() + L"\"";
         STARTUPINFOW si{sizeof(si)};

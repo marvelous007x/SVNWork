@@ -139,8 +139,9 @@ PROPERTY_LABELS = {"normal": _("Normal"), "modified": LABELS["modified"],
                    "conflicted": LABELS["conflicted"]}
 
 
-def changes(root, rules):
-    xml = ET.fromstring(svn(root, "status", "--xml", "--ignore-externals", "."))
+def changes(root, rules, *, scope="."):
+    subject = Path(scope)
+    xml = ET.fromstring(svn(root, "status", "--xml", "--ignore-externals", "--", target(scope)))
     entries = xml.findall("target/entry") + xml.findall("changelist/entry")
     unchecked = {e.get("path") for cl in xml.findall("changelist")
                  if cl.get("name") == "ignore-on-commit" for e in cl.findall("entry")}
@@ -156,9 +157,10 @@ def changes(root, rules):
 
     for entry in sorted(entries, key=lambda e: len(Path(e.get("path")).parts)):
         raw = entry.get("path")
-        if Path(raw) == Path(".svnignore"):
+        entry_path = Path(raw)
+        if not entry_path.is_relative_to(subject) or entry_path == Path(".svnignore"):
             continue
-        path = Path(raw).as_posix()
+        path = entry_path.as_posix()
         wc = entry.find("wc-status")
         state = wc.get("item")
         property_status = wc.get("props", "none")
@@ -201,8 +203,8 @@ def target_arguments(paths, targets_file):
     return ["--targets", str(targets_file)]
 
 
-def validate_selection(root, rules, selected):
-    current = changes(root, compile_rules(rules))
+def validate_selection(root, rules, selected, *, scope="."):
+    current = changes(root, compile_rules(rules), scope=scope)
     for row in selected:
         if row != current.get(row.path) or not row.enabled:
             raise ValueError(_("The status or ignore rules for {path} changed. Refresh and try again.")
@@ -210,7 +212,7 @@ def validate_selection(root, rules, selected):
     return current
 
 
-def commit(root, file, selected, message):
+def commit(root, file, selected, message, *, scope="."):
     paths = {r.path for r in selected}
     if not paths or not message.strip():
         raise ValueError(_("Select changes and enter a commit message."))
@@ -221,7 +223,18 @@ def commit(root, file, selected, message):
         log = Path(tmp) / "message"
         log.write_text(message, encoding="utf-8")
         rules = rules_text(file)
-        current = validate_selection(root, rules, selected)
+        current = validate_selection(root, rules, selected, scope=scope)
+        ancestors = [target(p.as_posix()) for p in Path(scope).parents if p != Path(".")]
+        if ancestors:
+            statuses = ET.fromstring(svn(root, "status", "--xml", "--ignore-externals",
+                                         "--depth", "empty", "--", *ancestors))
+            for entry in statuses.findall("target/entry"):
+                wc = entry.find("wc-status")
+                if (wc.get("item") in {"added", "deleted", "replaced", "conflicted"}
+                        or wc.get("copied") == "true" or wc.get("tree-conflicted") == "true"):
+                    raise ValueError(_("An ancestor directory has pending tree changes: {path}. "
+                                       "Open the commit window from that directory.")
+                                     .format(path=Path(entry.get("path")).as_posix()))
         for row in selected:
             for parent in Path(row.path).parents:
                 p = parent.as_posix()
@@ -232,7 +245,7 @@ def commit(root, file, selected, message):
             svn(root, "add", "--depth", "empty", *target_arguments(new, Path(tmp) / "add-targets"))
             staged = [replace(row, state="added", default=True) if row.state == "unversioned"
                       else row for row in selected]
-            validate_selection(root, rules, staged)
+            validate_selection(root, rules, staged, scope=scope)
         if rules_text(file) != rules:
             raise ValueError(_("The ignore rules changed while preparing the commit. Refresh and review your selection."))
         result = svn(root, "commit", "--depth", "empty", "--file", str(log),
@@ -276,8 +289,9 @@ def checkbox_image(app, *, checked=False, disabled=False):
 
 
 class Window:
-    def __init__(self, app, root, file):
+    def __init__(self, app, root, file, *, scope="."):
         self.app, self.root, self.file = app, root, file
+        self.scope = scope
         local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         self.preferences = local_data / "SVN Work" / "settings.json"
         preferences = read_preferences(self.preferences)
@@ -287,7 +301,7 @@ class Window:
         self.checked = set()
         self.visible_count = 0
         self.repository_url = None
-        app.title(_("{project} - Commit - {app}").format(project=root, app=APP_NAME))
+        app.title(_("{project} - Commit - {app}").format(project=root / scope, app=APP_NAME))
         app.minsize(620, 435)
         self.window_size = [1080, 620]
         size = preferences.get("size")
@@ -519,9 +533,15 @@ class Window:
         def load():
             url = self.repository_url
             if url is None:
-                entry = ET.fromstring(svn(self.root, "info", "--xml", ".")).find("entry")
+                subject = self.root / self.scope
+                destination = self.scope if subject.is_dir() else Path(self.scope).parent.as_posix()
+                try:
+                    info = svn(self.root, "info", "--xml", "--", target(destination))
+                except RuntimeError:
+                    info = svn(self.root, "info", "--xml", ".")
+                entry = ET.fromstring(info).find("entry")
                 url = entry.findtext("url")
-            return url, changes(self.root, compile_rules(rules_text(self.file)))
+            return url, changes(self.root, compile_rules(rules_text(self.file)), scope=self.scope)
 
         def display(result):
             self.repository_url, rows = result
@@ -735,7 +755,7 @@ class Window:
             self.refresh()
 
         self.log.configure(state="disabled")
-        self.run(_("Committing…"), lambda: commit(self.root, self.file, rows, msg), done, retry)
+        self.run(_("Committing…"), lambda: commit(self.root, self.file, rows, msg, scope=self.scope), done, retry)
 
 
 def main():
@@ -745,8 +765,9 @@ def main():
     app.withdraw()
     try:
         compile_rules("")
-        root, file = project(sys.argv[1])
-        Window(app, root, file)
+        subject = Path(sys.argv[1]).resolve()
+        root, file = project(subject)
+        Window(app, root, file, scope=subject.relative_to(root).as_posix())
     except ModuleNotFoundError:
         messagebox.showerror(_("Missing pathspec"), _("Run python -m pip install pathspec first."))
         return
