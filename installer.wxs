@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.1.0" Manufacturer="SVNWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
+  <Product Id="*" Name="SVN Work" Language="1033" Codepage="1252" Version="0.2.0" Manufacturer="SVNWork" UpgradeCode="F94F4A32-D36C-4E40-9D18-A97AD3AC99DE">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" Languages="1033" SummaryCodepage="1252"/>
     <MajorUpgrade DowngradeErrorMessage="A newer version is already installed."/>
     <MediaTemplate EmbedCab="yes"/>
