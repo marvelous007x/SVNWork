@@ -33,6 +33,8 @@
       </Dialog>
     </UI>
     <InstallUISequence>
+      <Show Dialog="PrepareDlg" Before="AppSearch">0</Show>
+      <Show Dialog="UserExit" OnExit="cancel">0</Show>
       <Show Dialog="UninstallChoiceDlg" Before="MaintenanceWelcomeDlg">Installed AND SVNWORK_UNINSTALL</Show>
       <Show Dialog="MaintenanceWelcomeDlg" Before="ResumeDlg">Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH AND NOT SVNWORK_UNINSTALL</Show>
       <Custom Action="DeleteUserSettings" After="ExecuteAction">Installed AND REMOVE~="ALL" AND SVNWORK_DELETE_SETTINGS = "1"</Custom>
