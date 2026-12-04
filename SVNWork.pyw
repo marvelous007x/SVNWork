@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from fnmatch import fnmatchcase
+from functools import cache
 import gettext
 import json
 import locale
@@ -380,16 +381,34 @@ def svn_global_ignores():
     return patterns.split()
 
 
+def nested_working_copy_check(root):
+    @cache
+    def in_nested_copy(path):
+        parent = path.parent
+        if path == parent:
+            return False
+        return in_nested_copy(parent) or any(
+            (root / path / name / "wc.db").is_file() for name in (".svn", "_svn"))
+
+    return in_nested_copy
+
+
 def changes(root, rules, *, scope="."):
+    subject = Path(scope)
+    in_nested_copy = nested_working_copy_check(root)
+    if in_nested_copy(subject):
+        return {}
     if not rules:
-        return scan_changes(root, lambda items: set(), scope=scope)
+        return scan_changes(root, lambda items: set(), in_nested_copy, scope=scope)
     with git_ignore_matcher(rules) as matcher:
         directories = matcher.directory_candidates(root, scope)
+        # Git can discover matches inside a separate SVN working copy.
         # Git can list a parent whose contents are all ignored. Confirm the directory itself matches.
-        excluded = {Path(path) for path in matcher.matches((path.as_posix(), True) for path in directories)}
-        return scan_changes(root, matcher.matches, scope=scope, excluded=excluded)
+        excluded = {Path(path) for path in matcher.matches(
+            (path.as_posix(), True) for path in directories if not in_nested_copy(path))}
+        return scan_changes(root, matcher.matches, in_nested_copy, scope=scope, excluded=excluded)
 
-def status_without_ignored_directories(root, subject, excluded, verbose, ignored):
+def status_without_ignored_directories(root, subject, excluded, verbose, ignored, in_nested_copy):
     excluded = {path for path in excluded if excluded.isdisjoint(path.parents)}
     parents = {parent for path in excluded for parent in path.parents if parent.is_relative_to(subject)}
     parent_args = ["--", *(target(path.as_posix()) for path in sorted(parents))]
@@ -429,7 +448,8 @@ def status_without_ignored_directories(root, subject, excluded, verbose, ignored
                    if path not in parents and path.as_posix() not in skipped
                    and wc.get("item") not in {"unversioned", "ignored", "external"}
                    and wc.get("file-external") != "true"
-                   and ((root / path).is_dir() or wc.get("item") in REMOVALS | {"obstructed", "incomplete"})]
+                   and ((root / path).is_dir() or wc.get("item") in REMOVALS | {"obstructed", "incomplete"})
+                   and not in_nested_copy(path)]
         if len(subprocess.list2cmdline(targets).encode("utf-16-le")) > 56000:
             return None
         if targets:
@@ -452,20 +472,21 @@ class StatusCandidate:
     in_ignored_changelist: bool
 
 
-def read_change_candidates(root, subject, scope, excluded, ignored):
+def read_change_candidates(root, subject, scope, excluded, ignored, in_nested_copy):
     status_args = ("--xml", "--ignore-externals", "--", target(scope))
 
     def read_status(verbose):
         if excluded:
-            xml = status_without_ignored_directories(root, subject, excluded, verbose, ignored)
+            xml = status_without_ignored_directories(root, subject, excluded, verbose, ignored, in_nested_copy)
             if xml is not None:
                 return xml
         return ET.fromstring(svn(root, "status", *verbose, *status_args))
 
     def status_entries(xml):
         entries = xml.findall("target/entry") + xml.findall("changelist/entry")
-        return [entry for entry in entries if (wc := entry.find("wc-status")).get("item") != "normal"
-                or wc.get("props") in {"modified", "conflicted"} or wc.get("tree-conflicted") == "true"]
+        return [entry for entry in entries if ((wc := entry.find("wc-status")).get("item") != "normal"
+                or wc.get("props") in {"modified", "conflicted"} or wc.get("tree-conflicted") == "true")
+                and not in_nested_copy(Path(entry.get("path")))]
 
     def removal_paths(entries):
         return {Path(entry.get("path")).as_posix() for entry in entries
@@ -501,7 +522,8 @@ def read_change_candidates(root, subject, scope, excluded, ignored):
         status = ET.fromstring(svn(root, "status", "--xml", "--ignore-externals", "--depth", "empty",
                                    "--", *ancestors))
         entries.extend(entry for entry in status.findall("target/entry")
-                       if entry.find("wc-status").get("item") in {"unversioned", "added"})
+                       if entry.find("wc-status").get("item") in {"unversioned", "added"}
+                       and not in_nested_copy(Path(entry.get("path"))))
 
     candidates = []
     for entry in entries:
@@ -571,9 +593,9 @@ def unversioned_changes(root, folder, subject, patterns, ignored, select_on_open
                     pending.extend(item.iterdir())
 
 
-def scan_changes(root, ignored, *, scope=".", excluded=()):
+def scan_changes(root, ignored, in_nested_copy, *, scope=".", excluded=()):
     subject = Path(scope)
-    candidates = read_change_candidates(root, subject, scope, excluded, ignored)
+    candidates = read_change_candidates(root, subject, scope, excluded, ignored, in_nested_copy)
     rows = {}
     blocked_dirs = set()
     deleted_dirs = set()
