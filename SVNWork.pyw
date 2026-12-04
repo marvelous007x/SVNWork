@@ -353,12 +353,86 @@ def svn_global_ignores():
 
 def changes(root, rules, *, scope="."):
     with git_ignore_matcher(rules) as ignored:
-        return scan_changes(root, ignored, scope=scope)
+        subject = Path(scope)
+        directories = set()
+        for rule in rules.splitlines():
+            if not rule.endswith("/") or rule.startswith(("!", "#")) or any(c in rule for c in "*?[\\:"):
+                continue
+            literal = rule[:-1]
+            if "/" not in literal:
+                continue
+            parts = literal.removeprefix("/").split("/")
+            if any(not part or part in {".", ".."} for part in parts):
+                continue
+            path = Path(*parts)
+            if path != subject and path.is_relative_to(subject) and (root / path).is_dir():
+                directories.add(path.as_posix())
+        excluded = {Path(path) for path in ignored((path, True) for path in directories)}
+        return scan_changes(root, ignored, scope=scope, excluded=excluded)
 
 
-def scan_changes(root, ignored, *, scope="."):
+def status_without_ignored_directories(root, subject, excluded, verbose, ignored):
+    excluded = {path for path in excluded if excluded.isdisjoint(path.parents)}
+    parents = {parent for path in excluded for parent in path.parents if parent.is_relative_to(subject)}
+    parent_args = ["--", *(target(path.as_posix()) for path in sorted(parents))]
+    if len(subprocess.list2cmdline(parent_args).encode("utf-16-le")) > 56000:
+        return None
+
+    options = ("--xml", "--ignore-externals")
+    try:
+        # Explicit shallower targets must not widen a sparse checkout.
+        info = ET.fromstring(svn(root, "info", "--xml", "--depth", "empty", *parent_args))
+        if len(info.findall("entry")) != len(parents) or any(
+                entry.findtext("wc-info/depth") != "infinity" for entry in info.findall("entry")):
+            return None
+        shallow = ET.fromstring(svn(root, "status", "--verbose", *options, "--depth", "immediates", *parent_args))
+        boundary = {}
+        for group in shallow.findall("target"):
+            parent = Path(group.get("path"))
+            for entry in group.findall("entry"):
+                path = Path(entry.get("path"))
+                # An explicitly queried directory also has an entry under its parent.
+                if path == parent and path != subject:
+                    group.remove(entry)
+                else:
+                    boundary[path] = entry.find("wc-status")
+        for parent in parents:
+            wc = boundary.get(parent)
+            if (wc is None or wc.get("item") != "normal" or wc.get("props") == "conflicted"
+                    or wc.get("tree-conflicted") == "true"):
+                return None
+
+        # Use the spelling reported by SVN and evaluate it against the full Git rules.
+        skipped = ignored((path.as_posix(), True) for path, wc in boundary.items()
+                          if path in excluded and wc.get("item") == "normal" and (root / path).is_dir())
+        if not skipped:
+            return None
+        targets = [target(path.as_posix()) for path, wc in boundary.items()
+                   if path not in parents and path.as_posix() not in skipped
+                   and wc.get("item") not in {"unversioned", "ignored", "external"}
+                   and wc.get("file-external") != "true"
+                   and ((root / path).is_dir() or wc.get("item") in REMOVALS | {"obstructed", "incomplete"})]
+        if len(subprocess.list2cmdline(targets).encode("utf-16-le")) > 56000:
+            return None
+        if targets:
+            deep = ET.fromstring(svn(root, "status", *verbose, *options, "--", *targets))
+            shallow.extend(deep)
+        return shallow
+    except (OSError, RuntimeError, ET.ParseError):
+        # Retry the original scope if an explicit target changed during the scan.
+        return None
+
+
+def scan_changes(root, ignored, *, scope=".", excluded=()):
     subject = Path(scope)
     status_args = ("--xml", "--ignore-externals", "--", target(scope))
+
+    def read_status(verbose):
+        if excluded:
+            xml = status_without_ignored_directories(root, subject, excluded, verbose, ignored)
+            if xml is not None:
+                return xml
+        return ET.fromstring(svn(root, "status", *verbose, *status_args))
 
     def status_entries(xml):
         entries = xml.findall("target/entry") + xml.findall("changelist/entry")
@@ -381,12 +455,12 @@ def scan_changes(root, ignored, *, scope="."):
     # An explicit child target can be inside a scheduled deletion. At the root, detect
     # removed directories first because SVN can omit their children in non-verbose output.
     verbose = () if subject == Path(".") else ("--verbose",)
-    xml = ET.fromstring(svn(root, "status", *verbose, *status_args))
+    xml = read_status(verbose)
     entries = status_entries(xml)
     removed = removal_paths(entries)
     removed_dirs = removal_directories(removed)
     if not verbose and removed_dirs:
-        xml = ET.fromstring(svn(root, "status", "--verbose", *status_args))
+        xml = read_status(("--verbose",))
         entries = status_entries(xml)
         all_removed = removal_paths(entries)
         removed_dirs = (removed_dirs & all_removed) | removal_directories(all_removed - removed)
