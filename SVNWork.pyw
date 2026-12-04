@@ -201,9 +201,9 @@ def rules_text(file):
 
 
 @contextmanager
-def git_ignore_matcher(text):
+def git_ignore_matcher(text, *, root=None, scope="."):
     if not text:
-        yield lambda items: set()
+        yield (lambda items: set()), ()
         return
 
     git = shutil.which("git.exe")
@@ -232,7 +232,20 @@ def git_ignore_matcher(text):
                               cwd=base, stdin=subprocess.DEVNULL, capture_output=True, **options)
         if init.returncode:
             raise RuntimeError(decode(init.stderr).strip() or _("Could not initialize Git ignore matching."))
-        command = [git, "--git-dir", str(repo / ".git"), "--work-tree", str(tree),
+        git_repo = [git, "--git-dir", str(repo / ".git")]
+        directories = ()
+        if root is not None and (root / scope).is_dir():
+            listing = subprocess.run([*git_repo, "--work-tree", str(root), "--literal-pathspecs",
+                                      "ls-files", "--others", "--ignored", "--directory", "-z",
+                                      "--exclude=.svn/", "--exclude=_svn/", "--exclude-from", str(rules),
+                                      "--", scope], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, **options)
+            if not listing.returncode:
+                subject = Path(scope)
+                directories = [path for raw in listing.stdout.split(b"\0") if raw.endswith(b"/")
+                               if (path := Path(decode(raw[:-1]))) != subject and path.is_relative_to(subject)
+                               and all(part.casefold() not in {".svn", "_svn"} for part in path.parts)]
+
+        command = [*git_repo, "--work-tree", str(tree),
                    "-c", f"core.excludesFile={rules}", "check-ignore", "--no-index",
                    "--stdin", "-z", "--verbose", "--non-matching"]
         with ThreadPoolExecutor(max_workers=1) as writer, subprocess.Popen(
@@ -279,7 +292,7 @@ def git_ignore_matcher(text):
                         if pattern and not pattern.startswith(b"!")}
 
             try:
-                yield matches
+                yield matches, directories
             except BaseException:
                 process.kill()
                 raise
@@ -352,22 +365,9 @@ def svn_global_ignores():
 
 
 def changes(root, rules, *, scope="."):
-    with git_ignore_matcher(rules) as ignored:
-        subject = Path(scope)
-        directories = set()
-        for rule in rules.splitlines():
-            if not rule.endswith("/") or rule.startswith(("!", "#")) or any(c in rule for c in "*?[\\:"):
-                continue
-            literal = rule[:-1]
-            if "/" not in literal:
-                continue
-            parts = literal.removeprefix("/").split("/")
-            if any(not part or part in {".", ".."} for part in parts):
-                continue
-            path = Path(*parts)
-            if path != subject and path.is_relative_to(subject) and (root / path).is_dir():
-                directories.add(path.as_posix())
-        excluded = {Path(path) for path in ignored((path, True) for path in directories)}
+    with git_ignore_matcher(rules, root=root, scope=scope) as (ignored, directories):
+        # Git can list a parent whose contents are all ignored. Confirm the directory itself matches.
+        excluded = {Path(path) for path in ignored((path.as_posix(), True) for path in directories)}
         return scan_changes(root, ignored, scope=scope, excluded=excluded)
 
 
@@ -649,7 +649,7 @@ def commit_targets(root, selected, rules, scope):
 def validate_tree_ignores(root, rules, trees):
     if not trees:
         return
-    with tempfile.TemporaryDirectory() as tmp, git_ignore_matcher(rules) as ignored:
+    with tempfile.TemporaryDirectory() as tmp, git_ignore_matcher(rules) as (ignored, _directories):
         arguments = target_arguments(trees, Path(tmp) / "tree-targets")
         xml = ET.fromstring(svn(root, "info", "--xml", "--depth", "infinity", *arguments))
         items = [(Path(entry.get("path")).as_posix(), entry.get("kind") == "dir")
