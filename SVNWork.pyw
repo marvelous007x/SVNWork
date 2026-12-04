@@ -126,7 +126,7 @@ def rules_text(file):
 @contextmanager
 def git_ignore_matcher(text):
     if not text:
-        yield lambda path, directory: False
+        yield lambda items: set()
         return
 
     git = shutil.which("git.exe")
@@ -158,33 +158,60 @@ def git_ignore_matcher(text):
         command = [git, "--git-dir", str(repo / ".git"), "--work-tree", str(tree),
                    "-c", f"core.excludesFile={rules}", "check-ignore", "--no-index",
                    "--stdin", "-z", "--verbose", "--non-matching"]
-        with subprocess.Popen(command, cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=errors, **options) as process:
-            def matches(path, directory):
-                if path == ".":
-                    return False
-                # Git uses the actual directory type to distinguish patterns such as dir/ and dir/*.
-                item = tree / path
-                (item if directory else item.parent).mkdir(parents=True, exist_ok=True)
-                name = path.encode("utf-8")
-                process.stdin.write(name + b"\0")
+        with ThreadPoolExecutor(max_workers=1) as writer, subprocess.Popen(
+                command, cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=errors, **options) as process:
+            created = {tree}
+
+            def send(names):
+                process.stdin.write(b"\0".join(names) + b"\0")
                 process.stdin.flush()
-                record = bytearray()
-                while record.count(0) < 4:
-                    part = process.stdout.read1(4096)
+
+            def matches(items):
+                paths = []
+                for path, directory in items:
+                    if path == ".":
+                        continue
+                    # Git uses the directory on disk to distinguish dir/ from dir/*.
+                    item = tree / path
+                    folder = item if directory else item.parent
+                    if folder not in created:
+                        folder.mkdir(parents=True, exist_ok=True)
+                        created.add(folder)
+                    paths.append(path)
+                if not paths:
+                    return set()
+
+                names = [path.encode("utf-8") for path in paths]
+                # Drain stdout while writing so neither pipe can fill and block the other.
+                write = writer.submit(send, names)
+                parts = []
+                remaining = 4 * len(names)
+                while remaining > 0:
+                    part = process.stdout.read1(65536)
                     if not part:
                         errors.seek(0)
                         raise RuntimeError(decode(errors.read()).strip() or _("Git ignore matching stopped."))
-                    record.extend(part)
-                _, _, pattern, returned, end = record.split(b"\0")
-                if returned != name or end:
+                    parts.append(part)
+                    remaining -= part.count(0)
+                write.result()
+                fields = b"".join(parts).split(b"\0")
+                if remaining or fields[-1] or fields[3::4] != names:
                     raise RuntimeError(_("Git returned an unexpected ignore result."))
-                return bool(pattern) and not pattern.startswith(b"!")
+                return {path for path, pattern in zip(paths, fields[2::4])
+                        if pattern and not pattern.startswith(b"!")}
 
             try:
                 yield matches
+            except BaseException:
+                process.kill()
+                raise
             finally:
-                process.stdin.close()
+                writer.shutdown()
+                try:
+                    process.stdin.close()
+                except BrokenPipeError:
+                    pass
 
 
 def save_rules(file, text):
@@ -254,8 +281,40 @@ def changes(root, rules, *, scope="."):
 
 def scan_changes(root, ignored, *, scope="."):
     subject = Path(scope)
-    xml = ET.fromstring(svn(root, "status", "--xml", "--verbose", "--ignore-externals", "--", target(scope)))
-    entries = xml.findall("target/entry") + xml.findall("changelist/entry")
+    status_args = ("--xml", "--ignore-externals", "--", target(scope))
+
+    def status_entries(xml):
+        entries = xml.findall("target/entry") + xml.findall("changelist/entry")
+        return [entry for entry in entries if (wc := entry.find("wc-status")).get("item") != "normal"
+                or wc.get("props") in {"modified", "conflicted"} or wc.get("tree-conflicted") == "true"]
+
+    def removal_paths(entries):
+        return {Path(entry.get("path")).as_posix() for entry in entries
+                if entry.find("wc-status").get("item") in REMOVALS}
+
+    def removal_directories(paths):
+        if not paths:
+            return set()
+        with tempfile.TemporaryDirectory() as tmp:
+            arguments = target_arguments(paths, Path(tmp) / "info-targets")
+            info = ET.fromstring(svn(root, "info", "--xml", "--depth", "empty", *arguments))
+            return {Path(entry.get("path")).as_posix() for entry in info.findall("entry")
+                    if entry.get("kind") == "dir"}
+
+    # An explicit child target can be inside a scheduled deletion. At the root, detect
+    # removed directories first because SVN can omit their children in non-verbose output.
+    verbose = () if subject == Path(".") else ("--verbose",)
+    xml = ET.fromstring(svn(root, "status", *verbose, *status_args))
+    entries = status_entries(xml)
+    removed = removal_paths(entries)
+    removed_dirs = removal_directories(removed)
+    if not verbose and removed_dirs:
+        xml = ET.fromstring(svn(root, "status", "--verbose", *status_args))
+        entries = status_entries(xml)
+        all_removed = removal_paths(entries)
+        removed_dirs = (removed_dirs & all_removed) | removal_directories(all_removed - removed)
+        removed = all_removed
+
     unchecked = {e.get("path") for cl in xml.findall("changelist")
                  if cl.get("name") == "ignore-on-commit" for e in cl.findall("entry")}
     rows = {}
@@ -277,16 +336,6 @@ def scan_changes(root, ignored, *, scope="."):
         entries.extend(entry for entry in status.findall("target/entry")
                        if entry.find("wc-status").get("item") in {"unversioned", "added"})
 
-    removed = {Path(entry.get("path")).as_posix() for entry in entries
-               if entry.find("wc-status").get("item") in REMOVALS}
-    removed_dirs = set()
-    if removed:
-        with tempfile.TemporaryDirectory() as tmp:
-            arguments = target_arguments(removed, Path(tmp) / "info-targets")
-            info = ET.fromstring(svn(root, "info", "--xml", "--depth", "empty", *arguments))
-            removed_dirs = {Path(entry.get("path")).as_posix() for entry in info.findall("entry")
-                            if entry.get("kind") == "dir"}
-
     def collect_unversioned(folder, base):
         nonlocal defaults
         if base not in svn_ignores:
@@ -302,38 +351,44 @@ def scan_changes(root, ignored, *, scope="."):
             ]
         pending = [folder]
         while pending:
-            item = pending.pop()
-            path = item.relative_to(root)
-            name = path.as_posix()
-            if item.name.casefold() in {".svn", "_svn"}:
-                continue
-            try:
-                info = item.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            directory = item.is_dir()
-            if directory and (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                              or (item / ".svn").is_dir() or (item / "_svn").is_dir()):
-                continue
-            if (ignored(name, directory)
-                    or any(fnmatchcase(item.name, pattern) or fnmatchcase(item.as_posix(), pattern)
-                           for pattern in svn_ignores[base])):
-                continue
-            rows[name] = Change(name, "unversioned", directory, select_on_open and path == subject, True, "none")
-            if directory:
-                if subject.is_relative_to(path) and subject != path:
-                    pending.append(root / path / subject.relative_to(path).parts[0])
-                else:
-                    pending.extend(item.iterdir())
+            candidates = []
+            for _ in range(min(len(pending), 1024)):
+                item = pending.pop()
+                if item.name.casefold() in {".svn", "_svn"}:
+                    continue
+                try:
+                    info = item.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                reparse = info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                directory = item.is_dir() if reparse else stat.S_ISDIR(info.st_mode)
+                if directory and (reparse or (item / ".svn").is_dir() or (item / "_svn").is_dir()):
+                    continue
+                absolute = item.as_posix()
+                if any(fnmatchcase(item.name, pattern) or fnmatchcase(absolute, pattern)
+                       for pattern in svn_ignores[base]):
+                    continue
+                path = item.relative_to(root)
+                candidates.append((item, path, path.as_posix(), directory))
 
-    for entry in sorted(entries, key=lambda e: len(Path(e.get("path")).parts)):
+            ignored_paths = ignored((name, directory) for _, _, name, directory in candidates)
+            for item, path, name, directory in candidates:
+                if name in ignored_paths:
+                    continue
+                rows[name] = Change(name, "unversioned", directory, select_on_open and path == subject, True, "none")
+                if directory:
+                    if subject.is_relative_to(path) and subject != path:
+                        pending.append(root / path / subject.relative_to(path).parts[0])
+                    else:
+                        pending.extend(item.iterdir())
+
+    candidates = []
+    for entry in entries:
         raw = entry.get("path")
         entry_path = Path(raw)
         if entry_path == Path(RULES_NAME) or any(part.casefold() in {".svn", "_svn"} for part in entry_path.parts):
             continue
         path = entry_path.as_posix()
-        if path in rows:
-            continue
         wc = entry.find("wc-status")
         state = wc.get("item")
         property_status = wc.get("props", "none")
@@ -343,15 +398,22 @@ def scan_changes(root, ignored, *, scope="."):
             state = "props"
         if state not in LABELS or wc.get("file-external") == "true":
             continue
+        directory = path in removed_dirs if path in removed else (root / path).is_dir()
+        candidates.append((entry_path, path, raw, wc, state, property_status, directory))
+
+    ignored_paths = ignored((path, directory) for _, path, _, _, _, _, directory in candidates)
+    for entry_path, path, raw, wc, state, property_status, directory in sorted(
+            candidates, key=lambda candidate: len(candidate[0].parts)):
+        if path in rows:
+            continue
         parents = {p.as_posix() for p in entry_path.parents}
         if parents & blocked_dirs or (state not in REMOVALS and parents & deleted_dirs):
             continue
-        directory = path in removed_dirs if path in removed else (root / path).is_dir()
         if directory and state in REMOVALS:
             deleted_dirs.add(path)
         if directory and state in {"conflicted", "obstructed", "incomplete"}:
             blocked_dirs.add(path)
-        if ignored(path, directory):
+        if path in ignored_paths:
             if directory:
                 blocked_dirs.add(path)
             continue
@@ -439,10 +501,12 @@ def validate_tree_ignores(root, rules, trees):
     with tempfile.TemporaryDirectory() as tmp, git_ignore_matcher(rules) as ignored:
         arguments = target_arguments(trees, Path(tmp) / "tree-targets")
         xml = ET.fromstring(svn(root, "info", "--xml", "--depth", "infinity", *arguments))
-        for entry in xml.findall("entry"):
-            path = Path(entry.get("path")).as_posix()
-            if ignored(path, entry.get("kind") == "dir"):
-                raise ValueError(_("The tree change includes an ignored path: {path}.").format(path=path))
+        items = [(Path(entry.get("path")).as_posix(), entry.get("kind") == "dir")
+                 for entry in xml.findall("entry")]
+        ignored_paths = ignored(items)
+        if ignored_paths:
+            path = next(path for path, _ in items if path in ignored_paths)
+            raise ValueError(_("The tree change includes an ignored path: {path}.").format(path=path))
 
 
 def commit(root, file, selected, message, *, scope=".", progress=None):
