@@ -20,7 +20,7 @@ import tkinter as tk
 import winreg
 from tkinter import font, messagebox, ttk
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from xml.etree import ElementTree as ET
 
 
@@ -200,12 +200,72 @@ def rules_text(file):
     return ""
 
 
-@contextmanager
-def git_ignore_matcher(text, *, root=None, scope="."):
-    if not text:
-        yield (lambda items: set()), ()
-        return
+class GitIgnore:
+    def __init__(self, git_repo, options, rules, tree, writer, process, errors):
+        self.git_repo = git_repo
+        self.options = options
+        self.rules = rules
+        self.tree = tree
+        self.writer = writer
+        self.process = process
+        self.errors = errors
+        self.created = {tree}
 
+    def directory_candidates(self, root, scope):
+        if not (root / scope).is_dir():
+            return ()
+        listing = subprocess.run([*self.git_repo, "--work-tree", str(root), "--literal-pathspecs",
+                                  "ls-files", "--others", "--ignored", "--directory", "-z",
+                                  "--exclude=.svn/", "--exclude=_svn/", "--exclude-from", str(self.rules),
+                                  "--", scope], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, **self.options)
+        if listing.returncode:
+            return ()
+        subject = Path(scope)
+        return [path for raw in listing.stdout.split(b"\0") if raw.endswith(b"/")
+                if (path := Path(decode(raw[:-1]))) != subject and path.is_relative_to(subject)
+                and all(part.casefold() not in {".svn", "_svn"} for part in path.parts)]
+
+    def _send(self, names):
+        self.process.stdin.write(b"\0".join(names) + b"\0")
+        self.process.stdin.flush()
+
+    def matches(self, items):
+        paths = []
+        for path, directory in items:
+            if path == ".":
+                continue
+            # Git uses the directory on disk to distinguish dir/ from dir/*.
+            item = self.tree / path
+            folder = item if directory else item.parent
+            if folder not in self.created:
+                folder.mkdir(parents=True, exist_ok=True)
+                self.created.add(folder)
+            paths.append(path)
+        if not paths:
+            return set()
+
+        names = [path.encode("utf-8") for path in paths]
+        # Drain stdout while writing so neither pipe can fill and block the other.
+        write = self.writer.submit(self._send, names)
+        parts = []
+        remaining = 4 * len(names)
+        while remaining > 0:
+            part = self.process.stdout.read1(65536)
+            if not part:
+                self.errors.seek(0)
+                raise RuntimeError(decode(self.errors.read()).strip() or _("Git ignore matching stopped."))
+            parts.append(part)
+            remaining -= part.count(0)
+        write.result()
+        fields = b"".join(parts).split(b"\0")
+        if remaining or fields[-1] or fields[3::4] != names:
+            raise RuntimeError(_("Git returned an unexpected ignore result."))
+        return {path for path, pattern in zip(paths, fields[2::4])
+                if pattern and not pattern.startswith(b"!")}
+
+
+@contextmanager
+def git_ignore_matcher(text):
     git = shutil.which("git.exe")
     if not git:
         for location in (Path(os.getenv("ProgramFiles", "C:/Program Files")),
@@ -233,66 +293,14 @@ def git_ignore_matcher(text, *, root=None, scope="."):
         if init.returncode:
             raise RuntimeError(decode(init.stderr).strip() or _("Could not initialize Git ignore matching."))
         git_repo = [git, "--git-dir", str(repo / ".git")]
-        directories = ()
-        if root is not None and (root / scope).is_dir():
-            listing = subprocess.run([*git_repo, "--work-tree", str(root), "--literal-pathspecs",
-                                      "ls-files", "--others", "--ignored", "--directory", "-z",
-                                      "--exclude=.svn/", "--exclude=_svn/", "--exclude-from", str(rules),
-                                      "--", scope], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, **options)
-            if not listing.returncode:
-                subject = Path(scope)
-                directories = [path for raw in listing.stdout.split(b"\0") if raw.endswith(b"/")
-                               if (path := Path(decode(raw[:-1]))) != subject and path.is_relative_to(subject)
-                               and all(part.casefold() not in {".svn", "_svn"} for part in path.parts)]
-
         command = [*git_repo, "--work-tree", str(tree),
                    "-c", f"core.excludesFile={rules}", "check-ignore", "--no-index",
                    "--stdin", "-z", "--verbose", "--non-matching"]
         with ThreadPoolExecutor(max_workers=1) as writer, subprocess.Popen(
                 command, cwd=tree, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=errors, **options) as process:
-            created = {tree}
-
-            def send(names):
-                process.stdin.write(b"\0".join(names) + b"\0")
-                process.stdin.flush()
-
-            def matches(items):
-                paths = []
-                for path, directory in items:
-                    if path == ".":
-                        continue
-                    # Git uses the directory on disk to distinguish dir/ from dir/*.
-                    item = tree / path
-                    folder = item if directory else item.parent
-                    if folder not in created:
-                        folder.mkdir(parents=True, exist_ok=True)
-                        created.add(folder)
-                    paths.append(path)
-                if not paths:
-                    return set()
-
-                names = [path.encode("utf-8") for path in paths]
-                # Drain stdout while writing so neither pipe can fill and block the other.
-                write = writer.submit(send, names)
-                parts = []
-                remaining = 4 * len(names)
-                while remaining > 0:
-                    part = process.stdout.read1(65536)
-                    if not part:
-                        errors.seek(0)
-                        raise RuntimeError(decode(errors.read()).strip() or _("Git ignore matching stopped."))
-                    parts.append(part)
-                    remaining -= part.count(0)
-                write.result()
-                fields = b"".join(parts).split(b"\0")
-                if remaining or fields[-1] or fields[3::4] != names:
-                    raise RuntimeError(_("Git returned an unexpected ignore result."))
-                return {path for path, pattern in zip(paths, fields[2::4])
-                        if pattern and not pattern.startswith(b"!")}
-
             try:
-                yield matches, directories
+                yield GitIgnore(git_repo, options, rules, tree, writer, process, errors)
             except BaseException:
                 process.kill()
                 raise
@@ -331,11 +339,19 @@ class Change:
     path: str
     state: str
     directory: bool
-    default: bool = field(compare=False)
+    default: bool
     enabled: bool
-    property_status: str = field(default="", compare=False)
-    lock_owner: str = field(default="", compare=False)
+    property_status: str = ""
+    lock_owner: str = ""
     copied: bool = False
+
+    def same_selection_state(self, other):
+        # Default selection, property text and lock owner may change independently.
+        return other is not None and (
+            self.path, self.state, self.directory, self.enabled, self.copied
+        ) == (
+            other.path, other.state, other.directory, other.enabled, other.copied
+        )
 
 
 LABELS = {"modified": _("Modified"), "added": _("Added"), "deleted": _("Deleted"),
@@ -365,11 +381,13 @@ def svn_global_ignores():
 
 
 def changes(root, rules, *, scope="."):
-    with git_ignore_matcher(rules, root=root, scope=scope) as (ignored, directories):
+    if not rules:
+        return scan_changes(root, lambda items: set(), scope=scope)
+    with git_ignore_matcher(rules) as matcher:
+        directories = matcher.directory_candidates(root, scope)
         # Git can list a parent whose contents are all ignored. Confirm the directory itself matches.
-        excluded = {Path(path) for path in ignored((path.as_posix(), True) for path in directories)}
-        return scan_changes(root, ignored, scope=scope, excluded=excluded)
-
+        excluded = {Path(path) for path in matcher.matches((path.as_posix(), True) for path in directories)}
+        return scan_changes(root, matcher.matches, scope=scope, excluded=excluded)
 
 def status_without_ignored_directories(root, subject, excluded, verbose, ignored):
     excluded = {path for path in excluded if excluded.isdisjoint(path.parents)}
@@ -423,8 +441,18 @@ def status_without_ignored_directories(root, subject, excluded, verbose, ignored
         return None
 
 
-def scan_changes(root, ignored, *, scope=".", excluded=()):
-    subject = Path(scope)
+@dataclass(frozen=True, slots=True)
+class StatusCandidate:
+    path: Path
+    relative_name: str
+    state: str
+    property_status: str
+    directory: bool
+    status: ET.Element
+    in_ignored_changelist: bool
+
+
+def read_change_candidates(root, subject, scope, excluded, ignored):
     status_args = ("--xml", "--ignore-externals", "--", target(scope))
 
     def read_status(verbose):
@@ -468,70 +496,12 @@ def scan_changes(root, ignored, *, scope=".", excluded=()):
 
     unchecked = {e.get("path") for cl in xml.findall("changelist")
                  if cl.get("name") == "ignore-on-commit" for e in cl.findall("entry")}
-    rows = {}
-    blocked_dirs = set()
-    deleted_dirs = set()
-    svn_ignores = {}
-    defaults = None
-    select_on_open = True
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\TortoiseSVN") as key:
-            select_on_open = bool(winreg.QueryValueEx(key, "SelectFilesForCommit")[0])
-    except OSError:
-        pass
-
     if subject != Path("."):
         ancestors = [target(parent.as_posix()) for parent in subject.parents]
         status = ET.fromstring(svn(root, "status", "--xml", "--ignore-externals", "--depth", "empty",
                                    "--", *ancestors))
         entries.extend(entry for entry in status.findall("target/entry")
                        if entry.find("wc-status").get("item") in {"unversioned", "added"})
-
-    def collect_unversioned(folder, base):
-        nonlocal defaults
-        if base not in svn_ignores:
-            if defaults is None:
-                defaults = svn_global_ignores()
-            properties = ET.fromstring(svn(root, "proplist", "--xml", "--verbose", "--show-inherited-props",
-                                            "--", target(base.as_posix())))
-            svn_ignores[base] = defaults + [
-                pattern for prop in properties.findall(".//property") + properties.findall(".//inherited_property")
-                if prop.get("name") == "svn:global-ignores"
-                or (prop.tag == "property" and prop.get("name") == "svn:ignore")
-                for pattern in (prop.text or "").splitlines()
-            ]
-        pending = [folder]
-        while pending:
-            candidates = []
-            for _ in range(min(len(pending), 1024)):
-                item = pending.pop()
-                if item.name.casefold() in {".svn", "_svn"}:
-                    continue
-                try:
-                    info = item.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                reparse = info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                directory = item.is_dir() if reparse else stat.S_ISDIR(info.st_mode)
-                if directory and (reparse or (item / ".svn").is_dir() or (item / "_svn").is_dir()):
-                    continue
-                absolute = item.as_posix()
-                if any(fnmatchcase(item.name, pattern) or fnmatchcase(absolute, pattern)
-                       for pattern in svn_ignores[base]):
-                    continue
-                path = item.relative_to(root)
-                candidates.append((item, path, path.as_posix(), directory))
-
-            ignored_paths = ignored((name, directory) for _, _, name, directory in candidates)
-            for item, path, name, directory in candidates:
-                if name in ignored_paths:
-                    continue
-                rows[name] = Change(name, "unversioned", directory, select_on_open and path == subject, True, "none")
-                if directory:
-                    if subject.is_relative_to(path) and subject != path:
-                        pending.append(root / path / subject.relative_to(path).parts[0])
-                    else:
-                        pending.extend(item.iterdir())
 
     candidates = []
     for entry in entries:
@@ -550,14 +520,80 @@ def scan_changes(root, ignored, *, scope=".", excluded=()):
         if state not in LABELS or wc.get("file-external") == "true":
             continue
         directory = path in removed_dirs if path in removed else (root / path).is_dir()
-        candidates.append((entry_path, path, raw, wc, state, property_status, directory))
+        candidates.append(StatusCandidate(entry_path, path, state, property_status, directory, wc, raw in unchecked))
 
-    ignored_paths = ignored((path, directory) for _, path, _, _, _, _, directory in candidates)
-    for entry_path, path, raw, wc, state, property_status, directory in sorted(
-            candidates, key=lambda candidate: len(candidate[0].parts)):
+    return candidates
+
+
+def directory_ignore_patterns(root, base, defaults):
+    properties = ET.fromstring(svn(root, "proplist", "--xml", "--verbose", "--show-inherited-props",
+                                    "--", target(base.as_posix())))
+    return defaults + [
+        pattern for prop in properties.findall(".//property") + properties.findall(".//inherited_property")
+        if prop.get("name") == "svn:global-ignores"
+        or (prop.tag == "property" and prop.get("name") == "svn:ignore")
+        for pattern in (prop.text or "").splitlines()
+    ]
+
+
+def unversioned_changes(root, folder, subject, patterns, ignored, select_on_open):
+    pending = [folder]
+    while pending:
+        candidates = []
+        for _ in range(min(len(pending), 1024)):
+            item = pending.pop()
+            if item.name.casefold() in {".svn", "_svn"}:
+                continue
+            try:
+                info = item.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            reparse = info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            directory = item.is_dir() if reparse else stat.S_ISDIR(info.st_mode)
+            if directory and (reparse or (item / ".svn").is_dir() or (item / "_svn").is_dir()):
+                continue
+            absolute = item.as_posix()
+            if any(fnmatchcase(item.name, pattern) or fnmatchcase(absolute, pattern)
+                   for pattern in patterns):
+                continue
+            path = item.relative_to(root)
+            candidates.append((item, path, path.as_posix(), directory))
+
+        ignored_paths = ignored((name, directory) for _, _, name, directory in candidates)
+        for item, path, name, directory in candidates:
+            if name in ignored_paths:
+                continue
+            yield Change(name, "unversioned", directory, select_on_open and path == subject, True, "none")
+            if directory:
+                if subject.is_relative_to(path) and subject != path:
+                    pending.append(root / path / subject.relative_to(path).parts[0])
+                else:
+                    pending.extend(item.iterdir())
+
+
+def scan_changes(root, ignored, *, scope=".", excluded=()):
+    subject = Path(scope)
+    candidates = read_change_candidates(root, subject, scope, excluded, ignored)
+    rows = {}
+    blocked_dirs = set()
+    deleted_dirs = set()
+    svn_ignores = {}
+    defaults = None
+    select_on_open = True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\TortoiseSVN") as key:
+            select_on_open = bool(winreg.QueryValueEx(key, "SelectFilesForCommit")[0])
+    except OSError:
+        pass
+
+    ignored_paths = ignored((candidate.relative_name, candidate.directory) for candidate in candidates)
+    for candidate in sorted(candidates, key=lambda candidate: len(candidate.path.parts)):
+        path = candidate.relative_name
+        state = candidate.state
+        directory = candidate.directory
         if path in rows:
             continue
-        parents = {p.as_posix() for p in entry_path.parents}
+        parents = {p.as_posix() for p in candidate.path.parents}
         if parents & blocked_dirs or (state not in REMOVALS and parents & deleted_dirs):
             continue
         if directory and state in REMOVALS:
@@ -569,15 +605,22 @@ def scan_changes(root, ignored, *, scope=".", excluded=()):
                 blocked_dirs.add(path)
             continue
         if directory and state == "unversioned":
-            collect_unversioned(root / entry_path, entry_path.parent)
+            base = candidate.path.parent
+            if base not in svn_ignores:
+                if defaults is None:
+                    defaults = svn_global_ignores()
+                svn_ignores[base] = directory_ignore_patterns(root, base, defaults)
+            rows.update((row.path, row) for row in unversioned_changes(
+                root, root / candidate.path, subject, svn_ignores[base], ignored, select_on_open))
             blocked_dirs.add(path)
             continue
         enabled = state in {"modified", "added", "deleted", "missing", "replaced", "unversioned", "props"}
+        wc = candidate.status
         copied = wc.get("copied") == "true"
         default = select_on_open and enabled and (state not in {"unversioned", "missing"}
-                                                  or entry_path == subject or copied)
-        rows[path] = Change(path, state, directory, default and raw not in unchecked, enabled,
-                            property_status, wc.findtext("lock/owner", default=""), copied)
+                                                  or candidate.path == subject or copied)
+        rows[path] = Change(path, state, directory, default and not candidate.in_ignored_changelist, enabled,
+                            candidate.property_status, wc.findtext("lock/owner", default=""), copied)
     if subject == Path("."):
         return rows
     scoped = {path for path in rows if Path(path).is_relative_to(subject)}
@@ -601,7 +644,7 @@ def target_arguments(paths, targets_file):
 def validate_selection(root, rules, selected, *, scope="."):
     current = changes(root, rules, scope=scope)
     for row in selected:
-        if row != current.get(row.path) or not row.enabled:
+        if not row.enabled or not row.same_selection_state(current.get(row.path)):
             raise ValueError(_("The status or ignore rules for {path} changed. Refresh and try again.")
                              .format(path=row.path))
     return current
@@ -647,14 +690,14 @@ def commit_targets(root, selected, rules, scope):
 
 
 def validate_tree_ignores(root, rules, trees):
-    if not trees:
+    if not rules or not trees:
         return
-    with tempfile.TemporaryDirectory() as tmp, git_ignore_matcher(rules) as (ignored, _directories):
+    with tempfile.TemporaryDirectory() as tmp, git_ignore_matcher(rules) as matcher:
         arguments = target_arguments(trees, Path(tmp) / "tree-targets")
         xml = ET.fromstring(svn(root, "info", "--xml", "--depth", "infinity", *arguments))
         items = [(Path(entry.get("path")).as_posix(), entry.get("kind") == "dir")
                  for entry in xml.findall("entry")]
-        ignored_paths = ignored(items)
+        ignored_paths = matcher.matches(items)
         if ignored_paths:
             path = next(path for path, _ in items if path in ignored_paths)
             raise ValueError(_("The tree change includes an ignored path: {path}.").format(path=path))
@@ -828,6 +871,15 @@ def checkbox_image(app, *, checked=False, disabled=False):
     return image
 
 
+CHANGE_COLUMNS = (
+    ("path", _("Path"), 570, 90, lambda row: row.path),
+    ("extension", _("Extension"), 90, 65, lambda row: "" if row.directory else Path(row.path).suffix),
+    ("state", _("Status"), 150, 60, lambda row: LABELS[row.state]),
+    ("property", _("Property status"), 120, 78, lambda row: PROPERTY_LABELS.get(row.property_status, "")),
+    ("lock", _("Lock"), 90, 45, lambda row: row.lock_owner),
+)
+
+
 class Window:
     def __init__(self, app, root, file, *, scope="."):
         self.app, self.root, self.file = app, root, file
@@ -918,53 +970,7 @@ class Window:
                 link.bind(sequence, lambda _, g=group: self.select_group(g))
         self.group_paths = {group: set() for group in self.group_links}
 
-        table = ttk.Frame(files)
-        table.pack(fill="both", expand=True)
-        columns = ("path", "extension", "state", "property", "lock")
-        order = preferences.get("column_order")
-        restored_order = []
-        if isinstance(order, list):
-            for column in order:
-                if column in columns and column not in restored_order:
-                    restored_order.append(column)
-        restored_order.extend(column for column in columns if column not in restored_order)
-        widths = preferences.get("column_widths")
-        if not isinstance(widths, dict):
-            widths = {}
-        self.tree = ttk.Treeview(table, style="Commit.Treeview", show="tree headings", selectmode="extended",
-                                 columns=(*columns, "space"), displaycolumns=(*restored_order, "space"), height=8)
-        checkbox_width = 2 + self.checkboxes[0].width()
-        self.tree.column("#0", width=checkbox_width, minwidth=checkbox_width, stretch=False)
-        for key, label, width, minimum in (("path", _("Path"), 570 - checkbox_width, 90),
-                                           ("extension", _("Extension"), 90, 65),
-                                           ("state", _("Status"), 150, 60),
-                                           ("property", _("Property status"), 120, 78),
-                                           ("lock", _("Lock"), 90, 45), ("space", "", 0, 0)):
-            saved_width = widths.get(key)
-            if key in columns and type(saved_width) is int:
-                width = max(minimum, min(8192, saved_width))
-            self.tree.heading(key, text=label, anchor="w")
-            self.tree.column(key, width=width, minwidth=minimum, stretch=key == "space", anchor="w")
-        for state, color in (("modified", "#0032A0"), ("props", "#0032A0"), ("added", "#640064"),
-                             ("deleted", "#640000"), ("missing", "#640000"), ("replaced", "#640000"),
-                             ("conflicted", "#FF0000"), ("obstructed", "#FF0000")):
-            self.tree.tag_configure(state, foreground=color)
-        scroll = ttk.Scrollbar(table, command=self.tree.yview)
-        scroll.pack(side="right", fill="y")
-        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
-        horizontal.pack(side="bottom", fill="x")
-        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
-        self.tree.pack(fill="both", expand=True)
-        self.heading_drag = None
-        self.column_marker = tk.Frame(self.tree, width=2, background="SystemHighlight")
-        self.tree.bind("<Button-1>", self.click)
-        self.tree.bind("<B1-Motion>", self.drag_heading)
-        self.tree.bind("<ButtonRelease-1>", self.drop_heading)
-        self.tree.bind("<space>", self.toggle_focused)
-        self.tree.bind("<Control-a>", lambda _: self.tree.selection_set(self.tree.get_children()))
-        self.tree.bind("<Double-1>", self.open_row)
-        self.tree.bind("<Button-3>", self.context)
-        self.row_menu = None
+        self.init_change_list(files, preferences)
 
         details = ttk.Frame(files)
         details.pack(fill="x", pady=(5, 0))
@@ -993,6 +999,55 @@ class Window:
         self.update_groups()
         self.log.focus_set()
         self.refresh()
+
+    def init_change_list(self, files, preferences):
+        table = ttk.Frame(files)
+        table.pack(fill="both", expand=True)
+        checkbox_width = 2 + self.checkboxes[0].width()
+        columns = tuple(key for key, *_ in CHANGE_COLUMNS)
+        order = preferences.get("column_order")
+        restored_order = []
+        if isinstance(order, list):
+            for column in order:
+                if column in columns and column not in restored_order:
+                    restored_order.append(column)
+        restored_order.extend(column for column in columns if column not in restored_order)
+        widths = preferences.get("column_widths")
+        if not isinstance(widths, dict):
+            widths = {}
+        self.tree = ttk.Treeview(table, style="Commit.Treeview", show="tree headings", selectmode="extended",
+                                 columns=(*columns, "space"), displaycolumns=(*restored_order, "space"), height=8)
+        self.tree.column("#0", width=checkbox_width, minwidth=checkbox_width, stretch=False)
+        for key, label, width, minimum, _value in CHANGE_COLUMNS:
+            if key == "path":
+                width -= checkbox_width
+            saved_width = widths.get(key)
+            if type(saved_width) is int:
+                width = max(minimum, min(8192, saved_width))
+            self.tree.heading(key, text=label, anchor="w")
+            self.tree.column(key, width=width, minwidth=minimum, stretch=False, anchor="w")
+        self.tree.heading("space", anchor="w")
+        self.tree.column("space", width=0, minwidth=0, stretch=True, anchor="w")
+        for state, color in (("modified", "#0032A0"), ("props", "#0032A0"), ("added", "#640064"),
+                             ("deleted", "#640000"), ("missing", "#640000"), ("replaced", "#640000"),
+                             ("conflicted", "#FF0000"), ("obstructed", "#FF0000")):
+            self.tree.tag_configure(state, foreground=color)
+        scroll = ttk.Scrollbar(table, command=self.tree.yview)
+        scroll.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        horizontal.pack(side="bottom", fill="x")
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        self.tree.pack(fill="both", expand=True)
+        self.heading_drag = None
+        self.column_marker = tk.Frame(self.tree, width=2, background="SystemHighlight")
+        self.tree.bind("<Button-1>", self.click)
+        self.tree.bind("<B1-Motion>", self.drag_heading)
+        self.tree.bind("<ButtonRelease-1>", self.drop_heading)
+        self.tree.bind("<space>", self.toggle_focused)
+        self.tree.bind("<Control-a>", lambda _: self.tree.selection_set(self.tree.get_children()))
+        self.tree.bind("<Double-1>", self.open_row)
+        self.tree.bind("<Button-3>", self.context)
+        self.row_menu = None
 
     def message_changed(self, _):
         if self.log.edit_modified():
@@ -1103,7 +1158,7 @@ class Window:
                 if path in select_deleted and row.state == "deleted":
                     checked.add(path)
                 elif path in previous:
-                    if path in self.checked and previous[path] == row:
+                    if path in self.checked and row.same_selection_state(previous[path]):
                         checked.add(path)
                 elif row.default:
                     checked.add(path)
@@ -1123,10 +1178,8 @@ class Window:
             if row.state == "unversioned" and not self.show_new.get():
                 self.checked.discard(p)
                 continue
-            extension = "" if row.directory else Path(p).suffix
             self.tree.insert("", "end", iid=p, image=self.row_checkbox(row), tags=(row.state,),
-                             values=(p, extension, LABELS[row.state], PROPERTY_LABELS.get(row.property_status, ""),
-                                     row.lock_owner))
+                             values=tuple(value(row) for *_, value in CHANGE_COLUMNS))
             if not row.enabled:
                 continue
             version = "unversioned" if row.state == "unversioned" else "tracked"
