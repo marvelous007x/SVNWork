@@ -1,6 +1,8 @@
 """SVN Work. Requires Python 3.10+, Tk, SVN and Git for ignore rules."""
 from configparser import ConfigParser
 from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 from fnmatch import fnmatchcase
 import gettext
 import json
@@ -84,6 +86,18 @@ def tortoise_proc():
     return proc
 
 
+def run_tortoise_paths(action, root, paths, window):
+    proc = tortoise_proc()
+    if not proc:
+        raise FileNotFoundError(_("TortoiseProc.exe was not found. Check your TortoiseSVN installation."))
+    with tempfile.TemporaryDirectory() as tmp:
+        path_file = Path(tmp) / "targets"
+        contents = "\n".join((root / path).as_posix() for path in sorted(paths))
+        path_file.write_text(contents + "\n", encoding="utf-16-le", newline="\n")
+        command = f'"{proc}" /command:{action} /pathfile:"{path_file}" /hwnd:{window}'
+        return subprocess.run(command, executable=proc, cwd=Path(proc).parent).returncode
+
+
 def open_tortoise_diff(path, unversioned):
     proc = tortoise_proc()
     if not proc:
@@ -96,6 +110,69 @@ def open_tortoise_diff(path, unversioned):
         empty.touch(exist_ok=True)
         command += f' /path2:"{empty}"'
     subprocess.Popen(command, executable=proc, cwd=Path(proc).parent)
+
+
+@contextmanager
+def windows_shell():
+    ole = ctypes.OleDLL("ole32")
+    ole.CoInitialize(None)
+    try:
+        yield ctypes.WinDLL("shell32")
+    finally:
+        ole.CoUninitialize()
+
+
+def open_with(window, path):
+    class OpenAsInfo(ctypes.Structure):
+        _fields_ = [("file", wintypes.LPCWSTR), ("file_class", wintypes.LPCWSTR), ("flags", wintypes.DWORD)]
+
+    with windows_shell() as shell:
+        show = shell.SHOpenWithDialog
+        show.argtypes = (wintypes.HWND, ctypes.POINTER(OpenAsInfo))
+        show.restype = ctypes.HRESULT
+        try:
+            show(window, ctypes.byref(OpenAsInfo(str(path), None, 0x0004)))  # OAIF_EXEC
+        except OSError as exc:
+            if (exc.winerror or 0) & 0xFFFFFFFF != 0x800704C7:  # ERROR_CANCELLED
+                raise
+
+
+def explore_to(path):
+    with windows_shell() as shell:
+        make_id = shell.ILCreateFromPathW
+        make_id.argtypes = (wintypes.LPCWSTR,)
+        make_id.restype = ctypes.c_void_p
+        item = make_id(str(path))
+        if not item:
+            raise FileNotFoundError(str(path))
+        select = shell.SHOpenFolderAndSelectItems
+        select.argtypes = (ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD)
+        select.restype = ctypes.HRESULT
+        free = ctypes.WinDLL("ole32").CoTaskMemFree
+        free.argtypes = (ctypes.c_void_p,)
+        free.restype = None
+        try:
+            select(item, 0, None, 0)
+        finally:
+            free(item)
+
+
+def recycle(window, paths):
+    class FileOperation(ctypes.Structure):
+        _fields_ = [("window", wintypes.HWND), ("function", wintypes.UINT), ("source", wintypes.LPCWSTR),
+                    ("destination", wintypes.LPCWSTR), ("flags", wintypes.WORD), ("aborted", wintypes.BOOL),
+                    ("mappings", ctypes.c_void_p), ("progress_title", wintypes.LPCWSTR)]
+
+    with windows_shell() as shell:
+        operate = shell.SHFileOperationW
+        operate.argtypes = (ctypes.POINTER(FileOperation),)
+        operate.restype = ctypes.c_int
+        # FO_DELETE with FOF_ALLOWUNDO and FOF_NO_CONNECTED_ELEMENTS.
+        source = ctypes.create_unicode_buffer("\0".join(map(str, paths)) + "\0")
+        operation = FileOperation(window, 3, ctypes.cast(source, wintypes.LPCWSTR), None, 0x2040)
+        result = operate(ctypes.byref(operation))
+        if result and not operation.aborted:
+            raise OSError(_("Windows could not delete the selected paths (error {code}).").format(code=result))
 
 
 def project(directory):
@@ -780,7 +857,7 @@ class Window:
         widths = preferences.get("column_widths")
         if not isinstance(widths, dict):
             widths = {}
-        self.tree = ttk.Treeview(table, style="Commit.Treeview", show="tree headings", selectmode="browse",
+        self.tree = ttk.Treeview(table, style="Commit.Treeview", show="tree headings", selectmode="extended",
                                  columns=(*columns, "space"), displaycolumns=(*restored_order, "space"), height=8)
         checkbox_width = 2 + self.checkboxes[0].width()
         self.tree.column("#0", width=checkbox_width, minwidth=checkbox_width, stretch=False)
@@ -809,9 +886,11 @@ class Window:
         self.tree.bind("<Button-1>", self.click)
         self.tree.bind("<B1-Motion>", self.drag_heading)
         self.tree.bind("<ButtonRelease-1>", self.drop_heading)
-        self.tree.bind("<space>", lambda _: self.toggle(self.tree.focus()))
+        self.tree.bind("<space>", self.toggle_focused)
+        self.tree.bind("<Control-a>", lambda _: self.tree.selection_set(self.tree.get_children()))
         self.tree.bind("<Double-1>", self.open_row)
         self.tree.bind("<Button-3>", self.context)
+        self.row_menu = None
 
         details = ttk.Frame(files)
         details.pack(fill="x", pady=(5, 0))
@@ -924,7 +1003,7 @@ class Window:
             done(result)
         self.app.after(75, poll)
 
-    def refresh(self):
+    def refresh(self, *, select_deleted=()):
         def load():
             url = self.repository_url
             if url is None:
@@ -947,16 +1026,22 @@ class Window:
             for path, row in rows.items():
                 if not row.enabled:
                     continue
-                if path in previous:
+                if path in select_deleted and row.state == "deleted":
+                    checked.add(path)
+                elif path in previous:
                     if path in self.checked and previous[path] == row:
                         checked.add(path)
                 elif row.default:
                     checked.add(path)
             self.checked = checked
             self.render_rows()
+            if any(path in self.checked and rows[path].directory for path in select_deleted):
+                self.set_checked(self.checked)
         self.run(_("Reading changes…"), load, display)
 
     def render_rows(self):
+        selected = self.tree.selection()
+        focused = self.tree.focus()
         self.tree.delete(*self.tree.get_children())
         for paths in self.group_paths.values():
             paths.clear()
@@ -978,6 +1063,9 @@ class Window:
                 group = ("modified" if row.state in {"props", "replaced"} else
                          "deleted" if row.state == "missing" else row.state)
                 self.group_paths[group].add(p)
+        self.tree.selection_set(tuple(p for p in selected if self.tree.exists(p)))
+        if focused and self.tree.exists(focused):
+            self.tree.focus(focused)
         self.visible_count = len(self.tree.get_children())
         self.update_count()
 
@@ -1049,7 +1137,15 @@ class Window:
         if region == "separator" and column == "#0":
             return "break"
         if self.tree.identify_element(event.x, event.y) == "image":
-            self.toggle(self.tree.identify_row(event.y), descendants=bool(event.state & 1))
+            p = self.tree.identify_row(event.y)
+            self.tree.focus(p)
+            self.tree.focus_set()
+            self.toggle(p, descendants=bool(event.state & 1))
+            return "break"
+
+    def toggle_focused(self, _event):
+        self.toggle(self.tree.focus())
+        return "break"
 
     def heading_slot(self, x):
         columns = self.tree["displaycolumns"]
@@ -1117,17 +1213,153 @@ class Window:
                 messagebox.showerror(_("Ignore rules"), str(exc), parent=editor)
                 return
             editor.destroy()
-            self.refresh()
+            if not extra:
+                self.refresh()
         ttk.Button(editor, text=_("Save"), command=save).pack(anchor="e", padx=8, pady=8)
 
     def context(self, event):
         p = self.tree.identify_row(event.y)
-        if p and p != "." and not self.busy:
-            literal = re.sub(r"([\\*?\[\] ])", r"\\\1", p)
-            menu = tk.Menu(self.app, tearoff=False)
-            rule = "/" + literal + ("/" if self.rows[p].directory else "") + "\n"
-            menu.add_command(label=_("Ignore this path…"), command=lambda: self.edit(rule))
+        if not p or self.busy:
+            return
+        self.tree.focus(p)
+        self.tree.focus_set()
+        selected = self.tree.selection()
+        if p not in selected:
+            self.tree.selection_set(p)
+            selected = (p,)
+        if self.row_menu is not None:
+            self.row_menu.destroy()
+        menu = self.row_menu = tk.Menu(self.app, tearoff=False)
+        rows = [self.rows[name] for name in selected]
+        revertable = [row.path for row in rows if row.state != "unversioned"]
+        if revertable:
+            menu.add_command(label=_("Revert…"), command=lambda: self.revert_paths(revertable))
+        if len(rows) == 1:
+            path = self.root / p
+            if path.exists():
+                if rows[0].state not in REMOVALS:
+                    menu.add_command(label=_("Open"), command=lambda: self.open_path(path))
+                    menu.add_command(label=_("Open with…"), command=lambda: self.open_path(path, choose=True))
+                menu.add_command(label=_("Explore to"), command=lambda: self.open_path(path, explore=True))
+        if "." not in selected and all(row.state not in {"added", "deleted"} for row in rows):
+            menu.add_command(label=_("Delete"), command=lambda: self.delete_paths(rows))
+        if menu.index("end") is not None:
+            menu.add_separator()
+        self.add_clipboard_menu(menu, selected, self.tree.identify_column(event.x))
+
+        if "." not in selected:
+            rules = []
+            for row in rows:
+                literal = re.sub(r"([\\*?\[\] ])", r"\\\1", row.path)
+                rules.append("/" + literal + ("/" if row.directory else "") + "\n")
+            menu.add_separator()
+            menu.add_command(label=_("Ignore this path…"), command=lambda: self.edit("".join(rules)))
+        try:
             menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def add_clipboard_menu(self, menu, selected, position):
+        clipboard = tk.Menu(menu, tearoff=False)
+        subject = Path(self.scope)
+        paths = [self.root / p for p in selected]
+        relative = []
+        for p, path in zip(selected, paths):
+            candidate = Path(p)
+            name = candidate.relative_to(subject).as_posix() if candidate.is_relative_to(subject) else p
+            relative.append(path.as_posix() if name == "." else name)
+        columns = [key for key in self.tree["displaycolumns"] if key != "space"]
+        headings = "\t".join(self.tree.heading(key, "text") for key in columns)
+        values = ["\t".join(self.tree.set(p, key) for key in columns) for p in selected]
+        for label, lines in ((_("full paths"), map(str, paths)), (_("relative paths"), relative),
+                             (_("file/foldernames"), (path.name for path in paths)),
+                             (_("all information"), [headings, *values])):
+            clipboard.add_command(label=label, command=lambda text="\n".join(lines): self.copy_to_clipboard(text))
+        column = "path" if position == "#0" else self.tree.column(position, "id") if position else None
+        if column in columns:
+            label = _("column '{name}'").format(name=self.tree.heading(column, "text"))
+            contents = "\n".join(self.tree.set(p, column) for p in selected)
+            clipboard.add_command(label=label, command=lambda: self.copy_to_clipboard(contents))
+        menu.add_cascade(label=_("Copy to clipboard"), menu=clipboard)
+
+    def copy_to_clipboard(self, text):
+        self.app.clipboard_clear()
+        self.app.clipboard_append(text)
+
+    def open_path(self, path, *, choose=False, explore=False):
+        try:
+            if explore:
+                explore_to(path)
+                return
+            if not choose:
+                try:
+                    os.startfile(path)
+                    return
+                except OSError:
+                    pass
+            open_with(self.app.winfo_id(), path)
+        except OSError as exc:
+            messagebox.showerror(_("Could not open path"), str(exc), parent=self.app)
+
+    def revert_paths(self, paths):
+        window = self.app.winfo_id()
+        self.run(_("Reverting…"), lambda: run_tortoise_paths("revert", self.root, paths, window),
+                 lambda _result: self.refresh())
+
+    def delete_paths(self, rows):
+        if self.busy:
+            return
+        window = self.app.winfo_id()
+        directories = {Path(row.path) for row in rows if row.directory}
+        targets = [row for row in rows if directories.isdisjoint(Path(row.path).parents)]
+        unversioned = [row.path for row in targets if row.state == "unversioned"]
+        versioned = {row.path for row in targets if row.state != "unversioned"}
+
+        def statuses(paths):
+            if not paths:
+                return {}
+            arguments = [target(p) for p in paths]
+            batches = [arguments]
+            if len(subprocess.list2cmdline(arguments).encode("utf-16-le")) > 56000:
+                batches = [[argument] for argument in arguments]
+            found = {}
+            for batch in batches:
+                xml = ET.fromstring(svn(self.root, "status", "--xml", "--depth", "empty", "--ignore-externals",
+                                       "--", *batch))
+                found.update((Path(entry.get("path")).as_posix(), entry.find("wc-status").get("item"))
+                             for entry in xml.findall("target/entry"))
+            return found
+
+        def verify_unversioned():
+            found = statuses(unversioned)
+            for p in unversioned:
+                if found.get(p) != "unversioned":
+                    raise ValueError(_("The status of {path} changed. Review the refreshed list.").format(path=p))
+
+        def prepare():
+            verify_unversioned()
+            if not versioned:
+                return True
+
+            result = run_tortoise_paths("remove", self.root, versioned, window)
+            if unversioned:
+                if result:
+                    # TortoiseSVN may schedule a missing item for deletion even on a failure exit.
+                    removed = statuses(versioned)
+                    if any(removed.get(p) != "deleted" for p in versioned):
+                        return False
+                verify_unversioned()
+            return True
+
+        def done(proceed):
+            if proceed and unversioned:
+                try:
+                    recycle(window, [self.root / p for p in unversioned])
+                except OSError as exc:
+                    messagebox.showerror(_("Could not delete path"), str(exc), parent=self.app)
+            self.refresh(select_deleted=versioned)
+
+        self.run(_("Deleting…"), prepare, done, self.refresh)
 
     def open_row(self, event):
         p = self.tree.identify_row(event.y)
