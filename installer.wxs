@@ -14,6 +14,8 @@
     </SetProperty>
     <CustomAction Id="DeleteUserSettings" Directory="System64Folder" Execute="immediate" Return="check"
       ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -WindowStyle Hidden -Command &quot;$p=$env:LOCALAPPDATA+'\SVN Work\settings.json';if(Test-Path -LiteralPath $p -PathType Leaf){Remove-Item -LiteralPath $p -ErrorAction Stop}&quot;"/>
+    <Binary Id="SetupFocusHelper" SourceFile="$(var.Payload)\SVNWorkSetupFocus.exe"/>
+    <CustomAction Id="RestoreSetupFocus" BinaryKey="SetupFocusHelper" ExeCommand="[CLIENTPROCESSID]" Execute="immediate" Return="asyncNoWait"/>
     <UI><UIRef Id="WixUI_InstallDir"/>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="5">NOT Installed</Publish>
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="5">1</Publish>
@@ -33,6 +35,7 @@
       </Dialog>
     </UI>
     <InstallUISequence>
+      <Custom Action="RestoreSetupFocus" Before="AppSearch">UILevel = 5 AND NOT PATCH AND NOT REMOVE AND NOT SVNWORK_UNINSTALL</Custom>
       <Show Dialog="PrepareDlg" Before="AppSearch">0</Show>
       <Show Dialog="UserExit" OnExit="cancel">0</Show>
       <Show Dialog="UninstallChoiceDlg" Before="MaintenanceWelcomeDlg">Installed AND SVNWORK_UNINSTALL</Show>
