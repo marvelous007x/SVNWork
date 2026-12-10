@@ -1257,21 +1257,27 @@ class Window:
     def toggle(self, p, *, descendants=False):
         if self.busy or not p or not self.tree.exists(p) or not self.rows[p].enabled:
             return
-        row = self.rows[p]
+        selected = self.tree.selection()
+        targets = {path for path in selected if self.rows[path].enabled} if p in selected else {p}
         if p in self.checked:
-            dropped = {p}
-            if row.state in REMOVALS:
-                dropped.update(parent for parent in pending_parents(self.rows, p)
-                               if self.rows[parent].state in REMOVALS)
-            paths = self.checked - dropped
-            if len(dropped) > 1 or (row.directory and (row.state not in {"modified", "props"} or descendants)):
+            removed_parents = {parent for path in targets if self.rows[path].state in REMOVALS
+                               for parent in pending_parents(self.rows, path)
+                               if self.rows[parent].state in REMOVALS}
+            paths = self.checked - targets - removed_parents
+            dropped_dirs = removed_parents | {
+                path for path in targets if self.rows[path].directory
+                and (self.rows[path].state not in {"modified", "props"} or descendants)
+            }
+            if dropped_dirs:
                 paths = {path for path in paths
-                         if not any(parent.as_posix() in dropped for parent in Path(path).parents)}
+                         if not any(parent.as_posix() in dropped_dirs for parent in Path(path).parents)}
         else:
-            paths = self.checked | {p}
-            if row.directory and descendants:
+            paths = self.checked | targets
+            if descendants:
+                directories = {path for path in targets if self.rows[path].directory}
                 paths.update(path for path, child in self.rows.items()
-                             if path.startswith(p + "/") and child.enabled and self.tree.exists(path))
+                             if child.enabled and self.tree.exists(path)
+                             and any(parent.as_posix() in directories for parent in Path(path).parents))
         self.set_checked(paths)
 
     def click(self, event):
@@ -1293,7 +1299,11 @@ class Window:
             return "break"
 
     def toggle_focused(self, _event):
-        self.toggle(self.tree.focus())
+        p = self.tree.focus()
+        selected = self.tree.selection()
+        if selected and (p not in selected or not self.rows[p].enabled):
+            p = next((path for path in selected if self.rows[path].enabled), "")
+        self.toggle(p)
         return "break"
 
     def heading_slot(self, x):
