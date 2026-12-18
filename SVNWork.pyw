@@ -1611,19 +1611,9 @@ class Window:
         versioned = {row.path for row in targets if row.state != "unversioned"}
 
         def statuses(paths):
-            if not paths:
-                return {}
-            arguments = [target(p) for p in paths]
-            batches = [arguments]
-            if len(subprocess.list2cmdline(arguments).encode("utf-16-le")) > 56000:
-                batches = [[argument] for argument in arguments]
-            found = {}
-            for batch in batches:
-                xml = ET.fromstring(svn(self.root, "status", "--xml", "--depth", "empty", "--ignore-externals",
-                                       "--", *batch))
-                found.update((Path(entry.get("path")).as_posix(), entry.find("wc-status").get("item"))
-                             for entry in xml.findall("target/entry"))
-            return found
+            xml = status_for_paths(self.root, map(Path, paths), "--depth", "empty")
+            return {Path(entry.get("path")).as_posix(): entry.find("wc-status").get("item")
+                    for entry in xml.findall("target/entry") + xml.findall("changelist/entry")}
 
         def verify_unversioned():
             found = statuses(unversioned)
