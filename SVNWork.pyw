@@ -4,7 +4,6 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
-from fnmatch import fnmatchcase
 from functools import cache
 import gettext
 import json
@@ -610,7 +609,26 @@ def directory_ignore_patterns(root, base, defaults):
     ]
 
 
+@cache
+def svn_glob_matcher():
+    binaries = (shutil.which("svn"), tortoise_proc(),
+                str(Path(os.getenv("ProgramFiles", "C:/Program Files")) / "TortoiseSVN/bin/svn.exe"))
+    for binary in binaries:
+        if binary:
+            for name in ("libapr_tsvn.dll", "libapr-1.dll"):
+                try:
+                    match = ctypes.CDLL(str(Path(binary).parent / name)).apr_fnmatch
+                except (OSError, AttributeError):
+                    continue
+                match.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+                match.restype = ctypes.c_int
+                return match
+    raise FileNotFoundError(_("The SVN ignore matching library was not found. Check your TortoiseSVN installation."))
+
+
 def unversioned_changes(root, folder, subject, patterns, ignored, select_on_open):
+    match = svn_glob_matcher() if patterns else None
+    patterns = [pattern.encode("utf-8") for pattern in patterns]
     pending = [folder]
     while pending:
         candidates = []
@@ -626,9 +644,9 @@ def unversioned_changes(root, folder, subject, patterns, ignored, select_on_open
             directory = item.is_dir() if reparse else stat.S_ISDIR(info.st_mode)
             if directory and (reparse or (item / ".svn").is_dir() or (item / "_svn").is_dir()):
                 continue
-            absolute = item.as_posix()
-            if any(fnmatchcase(item.name, pattern) or fnmatchcase(absolute, pattern)
-                   for pattern in patterns):
+            name = item.name.encode("utf-8")
+            # SVN uses APR glob matching on the UTF-8 basename.
+            if any(match(pattern, name, 0) == 0 for pattern in patterns):
                 continue
             path = item.relative_to(root)
             candidates.append((item, path, path.as_posix(), directory))
@@ -1305,8 +1323,7 @@ class Window:
                     checked.add(path)
             self.checked = checked
             self.render_rows()
-            if any(path in self.checked and rows[path].directory for path in select_deleted):
-                self.set_checked(self.checked)
+            self.set_checked(self.checked)
         self.run(_("Reading changes…"), load, display, on_error=failed, poll_progress=self.scan_notice.poll)
 
     def render_rows(self):
