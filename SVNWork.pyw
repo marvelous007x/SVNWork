@@ -3,6 +3,7 @@ from configparser import ConfigParser
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import cache
 import gettext
@@ -187,6 +188,19 @@ def project(directory):
     return root, root / ".svn" / RULES_NAME
 
 
+def commit_destination(root, scope):
+    directory = Path(scope)
+    if not (root / directory).is_dir():
+        directory = directory.parent
+    local_directory = str(root / directory)
+    try:
+        info = svn(root, "info", "--xml", "--", target(directory.as_posix()))
+        url = ET.fromstring(info).findtext("entry/url")
+    except (OSError, RuntimeError, ET.ParseError):
+        return local_directory
+    return url or local_directory
+
+
 def rules_text(file):
     try:
         return file.read_text(encoding="utf-8-sig")
@@ -220,7 +234,8 @@ class GitIgnore:
                                   "--exclude=.svn/", "--exclude=_svn/", "--exclude-from", str(self.rules),
                                   "--", scope], cwd=root, stdin=subprocess.DEVNULL, capture_output=True, **self.options)
         if listing.returncode:
-            return ()
+            raise RuntimeError(f"Ignored directory discovery failed (Git exit code {listing.returncode}): "
+                               f"{decode(listing.stderr).strip()}")
         subject = Path(scope)
         return [path for raw in listing.stdout.split(b"\0") if raw.endswith(b"/")
                 if (path := Path(decode(raw[:-1]))) != subject and path.is_relative_to(subject)
@@ -302,11 +317,9 @@ def git_ignore_matcher(text):
                 stderr=errors, **options) as process:
             try:
                 yield GitIgnore(git_repo, options, rules, tree, writer, process, errors)
-            except BaseException:
-                process.kill()
-                raise
             finally:
                 writer.shutdown()
+                # Let Git for Windows release the work tree before temporary-directory cleanup.
                 try:
                     process.stdin.close()
                 except BrokenPipeError:
@@ -393,72 +406,102 @@ def nested_working_copy_check(root):
     return in_nested_copy
 
 
-def changes(root, rules, *, scope="."):
+def app_data_directory():
+    local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    return local_data / APP_NAME
+
+
+def record_scan_failure(root, scope, reason):
+    record = {
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "event": "scan_failed",
+        "working_copy": str(root),
+        "scope": str(root / scope),
+        "reason": reason,
+    }
+    directory = app_data_directory()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / "scan.log").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except (OSError, UnicodeError):
+        return _("Scan stopped. Could not write scan.log.")
+    return _("Scan stopped. Open log folder.")
+
+
+def changes(root, rules, *, scope=".", on_scan_failure=None):
     subject = Path(scope)
     in_nested_copy = nested_working_copy_check(root)
     if in_nested_copy(subject):
         return {}
-    if not rules:
-        return scan_changes(root, lambda items: set(), in_nested_copy, scope=scope)
-    with git_ignore_matcher(rules) as matcher:
-        directories = matcher.directory_candidates(root, scope)
-        # Git can discover matches inside a separate SVN working copy.
-        # Git can list a parent whose contents are all ignored. Confirm the directory itself matches.
-        excluded = {Path(path) for path in matcher.matches(
-            (path.as_posix(), True) for path in directories if not in_nested_copy(path))}
-        return scan_changes(root, matcher.matches, in_nested_copy, scope=scope, excluded=excluded)
-
-def status_without_ignored_directories(root, subject, excluded, verbose, ignored, in_nested_copy):
-    excluded = {path for path in excluded if excluded.isdisjoint(path.parents)}
-    parents = {parent for path in excluded for parent in path.parents if parent.is_relative_to(subject)}
-    parent_args = ["--", *(target(path.as_posix()) for path in sorted(parents))]
-    if len(subprocess.list2cmdline(parent_args).encode("utf-16-le")) > 56000:
-        return None
-
-    options = ("--xml", "--ignore-externals")
     try:
-        # Explicit shallower targets must not widen a sparse checkout.
-        info = ET.fromstring(svn(root, "info", "--xml", "--depth", "empty", *parent_args))
-        if len(info.findall("entry")) != len(parents) or any(
-                entry.findtext("wc-info/depth") != "infinity" for entry in info.findall("entry")):
-            return None
-        shallow = ET.fromstring(svn(root, "status", "--verbose", *options, "--depth", "immediates", *parent_args))
-        boundary = {}
-        for group in shallow.findall("target"):
-            parent = Path(group.get("path"))
+        if not rules:
+            return scan_changes(root, lambda items: set(), in_nested_copy, scope=scope)
+        with git_ignore_matcher(rules) as matcher:
+            if (root / subject).is_dir() and subject.as_posix() in matcher.matches([(subject.as_posix(), True)]):
+                return {}
+            directories = matcher.directory_candidates(root, scope)
+            # Git can list a parent whose contents are all ignored. Confirm the directory itself matches.
+            excluded = {Path(path) for path in matcher.matches(
+                (path.as_posix(), True) for path in directories if not in_nested_copy(path))}
+            return scan_changes(root, matcher.matches, in_nested_copy, scope=scope, excluded=excluded)
+    except (OSError, RuntimeError, UnicodeError, ET.ParseError) as exc:
+        notice = record_scan_failure(root, scope, str(exc))
+        if on_scan_failure is not None:
+            on_scan_failure(notice)
+        raise
+
+
+def status_for_paths(root, paths, *options):
+    xml = ET.Element("status")
+    batch = []
+    size = 0
+    for path in sorted(paths):
+        argument = target(path.as_posix())
+        length = len(subprocess.list2cmdline([argument]).encode("utf-16-le")) + 2
+        if batch and size + length > 56000:
+            xml.extend(ET.fromstring(svn(root, "status", "--xml", "--ignore-externals", *options, "--", *batch)))
+            batch = []
+            size = 0
+        batch.append(argument)
+        size += length
+    if batch:
+        xml.extend(ET.fromstring(svn(root, "status", "--xml", "--ignore-externals", *options, "--", *batch)))
+    return xml
+
+
+def status_without_ignored_directories(root, subject, excluded, verbose, in_nested_copy):
+    # SVN reports the immediate children before we choose which branches to descend into.
+    split_paths = {parent for path in excluded for parent in path.parents if parent.is_relative_to(subject)}
+    xml = ET.Element("status")
+    shallow = {subject}
+    deep = set()
+    while shallow:
+        current = shallow
+        shallow = set()
+        level = status_for_paths(root, current, "--verbose", "--depth", "immediates")
+        for group in level.findall("target"):
+            directory = Path(group.get("path"))
             for entry in group.findall("entry"):
                 path = Path(entry.get("path"))
-                # An explicitly queried directory also has an entry under its parent.
-                if path == parent and path != subject:
+                if path == directory:
+                    if path != subject:
+                        group.remove(entry)
+                    continue
+                if path in excluded or in_nested_copy(path):
                     group.remove(entry)
-                else:
-                    boundary[path] = entry.find("wc-status")
-        for parent in parents:
-            wc = boundary.get(parent)
-            if (wc is None or wc.get("item") != "normal" or wc.get("props") == "conflicted"
-                    or wc.get("tree-conflicted") == "true"):
-                return None
-
-        # Use the spelling reported by SVN and evaluate it against the full Git rules.
-        skipped = ignored((path.as_posix(), True) for path, wc in boundary.items()
-                          if path in excluded and wc.get("item") == "normal" and (root / path).is_dir())
-        if not skipped:
-            return None
-        targets = [target(path.as_posix()) for path, wc in boundary.items()
-                   if path not in parents and path.as_posix() not in skipped
-                   and wc.get("item") not in {"unversioned", "ignored", "external"}
-                   and wc.get("file-external") != "true"
-                   and ((root / path).is_dir() or wc.get("item") in REMOVALS | {"obstructed", "incomplete"})
-                   and not in_nested_copy(path)]
-        if len(subprocess.list2cmdline(targets).encode("utf-16-le")) > 56000:
-            return None
-        if targets:
-            deep = ET.fromstring(svn(root, "status", *verbose, *options, "--", *targets))
-            shallow.extend(deep)
-        return shallow
-    except (OSError, RuntimeError, ET.ParseError):
-        # Retry the original scope if an explicit target changed during the scan.
-        return None
+                    continue
+                wc = entry.find("wc-status")
+                item = wc.get("item")
+                if item in {"unversioned", "ignored", "external"} or wc.get("file-external") == "true":
+                    continue
+                if path in split_paths:
+                    shallow.add(path)
+                elif (root / path).is_dir() or item in REMOVALS | {"obstructed", "incomplete"}:
+                    deep.add(path)
+        xml.extend(level)
+    xml.extend(status_for_paths(root, deep, *verbose))
+    return xml
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,15 +515,8 @@ class StatusCandidate:
     in_ignored_changelist: bool
 
 
-def read_change_candidates(root, subject, scope, excluded, ignored, in_nested_copy):
-    status_args = ("--xml", "--ignore-externals", "--", target(scope))
-
-    def read_status(verbose):
-        if excluded:
-            xml = status_without_ignored_directories(root, subject, excluded, verbose, ignored, in_nested_copy)
-            if xml is not None:
-                return xml
-        return ET.fromstring(svn(root, "status", *verbose, *status_args))
+def read_change_candidates(root, subject, excluded, in_nested_copy):
+    options = ("--xml", "--ignore-externals")
 
     def status_entries(xml):
         entries = xml.findall("target/entry") + xml.findall("changelist/entry")
@@ -504,15 +540,31 @@ def read_change_candidates(root, subject, scope, excluded, ignored, in_nested_co
     # An explicit child target can be inside a scheduled deletion. At the root, detect
     # removed directories first because SVN can omit their children in non-verbose output.
     verbose = () if subject == Path(".") else ("--verbose",)
-    xml = read_status(verbose)
+    if excluded:
+        xml = status_without_ignored_directories(root, subject, excluded, verbose, in_nested_copy)
+    else:
+        xml = ET.fromstring(svn(root, "status", *verbose, *options, "--", target(subject.as_posix())))
     entries = status_entries(xml)
     removed = removal_paths(entries)
     removed_dirs = removal_directories(removed)
     if not verbose and removed_dirs:
-        xml = read_status(("--verbose",))
-        entries = status_entries(xml)
-        all_removed = removal_paths(entries)
-        removed_dirs = (removed_dirs & all_removed) | removal_directories(all_removed - removed)
+        top_removed = {Path(path) for path in removed_dirs if not any(
+            parent.as_posix() in removed_dirs for parent in Path(path).parents)}
+        details = ET.Element("status")
+        unpruned = set()
+        for directory in sorted(top_removed):
+            children = {path for path in excluded if path.is_relative_to(directory)}
+            if children:
+                details.extend(status_without_ignored_directories(
+                    root, directory, children, ("--verbose",), in_nested_copy))
+            else:
+                unpruned.add(directory)
+        details.extend(status_for_paths(root, unpruned, "--verbose"))
+        details_entries = status_entries(details)
+        xml.extend(details)
+        entries.extend(details_entries)
+        all_removed = removed | removal_paths(details_entries)
+        removed_dirs |= removal_directories(all_removed - removed)
         removed = all_removed
 
     unchecked = {e.get("path") for cl in xml.findall("changelist")
@@ -595,7 +647,7 @@ def unversioned_changes(root, folder, subject, patterns, ignored, select_on_open
 
 def scan_changes(root, ignored, in_nested_copy, *, scope=".", excluded=()):
     subject = Path(scope)
-    candidates = read_change_candidates(root, subject, scope, excluded, ignored, in_nested_copy)
+    candidates = read_change_candidates(root, subject, excluded, in_nested_copy)
     rows = {}
     blocked_dirs = set()
     deleted_dirs = set()
@@ -620,8 +672,6 @@ def scan_changes(root, ignored, in_nested_copy, *, scope=".", excluded=()):
             continue
         if directory and state in REMOVALS:
             deleted_dirs.add(path)
-        if directory and state in {"conflicted", "obstructed", "incomplete"}:
-            blocked_dirs.add(path)
         if path in ignored_paths:
             if directory:
                 blocked_dirs.add(path)
@@ -663,8 +713,8 @@ def target_arguments(paths, targets_file):
     return ["--targets", str(targets_file)]
 
 
-def validate_selection(root, rules, selected, *, scope="."):
-    current = changes(root, rules, scope=scope)
+def validate_selection(root, rules, selected, *, scope=".", on_scan_failure=None):
+    current = changes(root, rules, scope=scope, on_scan_failure=on_scan_failure)
     for row in selected:
         if not row.enabled or not row.same_selection_state(current.get(row.path)):
             raise ValueError(_("The status or ignore rules for {path} changed. Refresh and try again.")
@@ -681,9 +731,9 @@ def pending_parents(rows, path):
             yield row.path
 
 
-def commit_targets(root, selected, rules, scope):
+def commit_targets(root, selected, rules, scope, *, on_scan_failure=None):
     paths = {r.path for r in selected}
-    current = validate_selection(root, rules, selected, scope=scope)
+    current = validate_selection(root, rules, selected, scope=scope, on_scan_failure=on_scan_failure)
     ancestors = [target(p.as_posix()) for p in Path(scope).parents if p != Path(".")]
     if ancestors:
         statuses = ET.fromstring(svn(root, "status", "--xml", "--ignore-externals",
@@ -691,7 +741,7 @@ def commit_targets(root, selected, rules, scope):
         for entry in statuses.findall("target/entry"):
             wc = entry.find("wc-status")
             ancestor = Path(entry.get("path")).as_posix()
-            if (wc.get("item") in REMOVALS | {"replaced", "conflicted", "obstructed", "incomplete"}
+            if (wc.get("item") in REMOVALS | {"replaced", "conflicted", "obstructed"}
                     or (wc.get("item") == "added" and ancestor not in paths)
                     or (wc.get("copied") == "true" and ancestor not in paths)
                     or wc.get("tree-conflicted") == "true"):
@@ -730,7 +780,8 @@ def commit(root, file, selected, message, *, scope=".", progress=None):
         raise ValueError(_("Select changes and enter a commit message."))
     with tempfile.TemporaryDirectory() as tmp:
         rules = rules_text(file)
-        paths = commit_targets(root, selected, rules, scope)
+        on_scan_failure = None if progress is None else progress.scan_notice.messages.put
+        paths = commit_targets(root, selected, rules, scope, on_scan_failure=on_scan_failure)
         arguments = target_arguments(paths, Path(tmp) / "commit-targets")
         log = Path(tmp) / "message"
         log.write_text(message, encoding="utf-8")
@@ -741,7 +792,7 @@ def commit(root, file, selected, message, *, scope=".", progress=None):
             svn(root, "add", "--depth", "empty", *target_arguments(new, Path(tmp) / "add-targets"))
             staged = [replace(row, state="added", default=True) if row.state == "unversioned"
                       else row for row in selected]
-            validate_selection(root, rules, staged, scope=scope)
+            validate_selection(root, rules, staged, scope=scope, on_scan_failure=on_scan_failure)
         missing = {row.path for row in selected if row.state == "missing"}
         if missing:
             removals = [path for path in missing if not any(p.as_posix() in missing for p in Path(path).parents)]
@@ -754,6 +805,36 @@ def commit(root, file, selected, message, *, scope=".", progress=None):
         if not result.strip():
             raise ValueError(_("SVN created no new revision. Refresh and review your changes."))
         return decode(result)
+
+
+class ScanNotice(ttk.Label):
+    def __init__(self, parent):
+        link_font = font.nametofont("TkDefaultFont", root=parent).copy()
+        link_font.configure(underline=True)
+        super().__init__(parent, foreground="#005EA6", cursor="hand2", font=link_font, takefocus=True)
+        self.link_font = link_font
+        self.messages = SimpleQueue()
+        for sequence in ("<Button-1>", "<Return>", "<space>"):
+            self.bind(sequence, self.open_folder)
+
+    def clear(self):
+        self.pack_forget()
+
+    def poll(self):
+        while True:
+            try:
+                notice = self.messages.get_nowait()
+            except Empty:
+                return
+            self.configure(text=notice)
+            self.pack(side="left", padx=8)
+
+    def open_folder(self, _):
+        try:
+            os.startfile(app_data_directory())
+        except OSError as exc:
+            messagebox.showerror(_("Could not open log folder"), str(exc), parent=self.winfo_toplevel())
+        return "break"
 
 
 class CommitProgress:
@@ -791,6 +872,7 @@ class CommitProgress:
         footer.pack(fill="x", pady=(12, 0))
         self.status = tk.StringVar(master=self.dialog, value=_("Preparing commit…"))
         ttk.Label(footer, textvariable=self.status).pack(side="left")
+        self.scan_notice = ScanNotice(footer)
         self.cancel = ttk.Button(footer, text=_("Cancel"), command=self.dismiss)
         self.cancel.pack(side="right")
         self.ok = ttk.Button(footer, text=_("OK"), command=self.dismiss, state="disabled", default="active")
@@ -806,6 +888,7 @@ class CommitProgress:
         self.tree.see(row)
 
     def poll(self):
+        self.scan_notice.poll()
         for line_index in range(150 if self.running else self.lines.qsize()):
             try:
                 line = self.lines.get_nowait()
@@ -906,15 +989,14 @@ class Window:
     def __init__(self, app, root, file, *, scope="."):
         self.app, self.root, self.file = app, root, file
         self.scope = scope
-        local_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        self.preferences = local_data / "SVN Work" / "settings.json"
+        destination = commit_destination(root, scope)
+        self.preferences = app_data_directory() / "settings.json"
         preferences = read_preferences(self.preferences)
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.busy = False
         self.rows = {}
         self.checked = set()
         self.visible_count = 0
-        self.repository_url = None
         app.title(_("{project} - Commit - {app}").format(project=root / scope, app=APP_NAME))
         app.minsize(620, 435)
         self.window_size = [1080, 620]
@@ -949,7 +1031,7 @@ class Window:
         location = ttk.Frame(body)
         location.pack(fill="x", pady=(0, 8))
         ttk.Label(location, text=_("Commit to:")).pack(anchor="w", pady=(0, 4))
-        self.destination = tk.StringVar(value=str(root))
+        self.destination = tk.StringVar(value=destination)
         tk.Entry(location, textvariable=self.destination, state="readonly", font=bold,
                  foreground="SystemWindowText", readonlybackground="SystemButtonFace",
                  relief="flat", highlightthickness=0, borderwidth=0).pack(fill="x")
@@ -1002,6 +1084,7 @@ class Window:
         self.visibility.pack(side="left")
         self.status = tk.StringVar()
         ttk.Label(details, textvariable=self.status).pack(side="right")
+        self.scan_notice = ScanNotice(details)
         footer = ttk.Frame(body)
         footer.pack(fill="x", pady=(9, 0))
         ttk.Button(footer, text=_(".svnignore rules…"), command=self.edit).pack(side="left")
@@ -1122,7 +1205,7 @@ class Window:
             self.worker.shutdown(wait=False)
             self.app.destroy()
 
-    def run(self, label, job, done, failed=None, *, on_error=None):
+    def run(self, label, job, done, failed=None, *, on_error=None, poll_progress=None):
         if self.busy:
             return
         self.busy = True
@@ -1133,7 +1216,10 @@ class Window:
         future = self.worker.submit(job)
 
         def poll():
-            if not future.done():
+            finished = future.done()
+            if poll_progress is not None:
+                poll_progress()
+            if not finished:
                 self.app.after(75, poll)
                 return
             self.busy = False
@@ -1155,22 +1241,22 @@ class Window:
         self.app.after(75, poll)
 
     def refresh(self, *, select_deleted=()):
-        def load():
-            url = self.repository_url
-            if url is None:
-                subject = self.root / self.scope
-                destination = self.scope if subject.is_dir() else Path(self.scope).parent.as_posix()
-                try:
-                    info = svn(self.root, "info", "--xml", "--", target(destination))
-                except RuntimeError:
-                    info = svn(self.root, "info", "--xml", ".")
-                entry = ET.fromstring(info).find("entry")
-                url = entry.findtext("url")
-            return url, changes(self.root, rules_text(self.file), scope=self.scope)
+        if self.busy:
+            return
+        self.scan_notice.clear()
 
-        def display(result):
-            self.repository_url, rows = result
-            self.destination.set(self.repository_url or str(self.root))
+        def load():
+            return changes(self.root, rules_text(self.file), scope=self.scope,
+                           on_scan_failure=self.scan_notice.messages.put)
+
+        def failed(exc):
+            self.rows.clear()
+            self.checked.clear()
+            self.render_rows()
+            self.status.set(_("Reading changes failed"))
+            messagebox.showerror(APP_NAME, str(exc), parent=self.app)
+
+        def display(rows):
             previous = self.rows
             self.rows = rows
             checked = set()
@@ -1188,7 +1274,7 @@ class Window:
             self.render_rows()
             if any(path in self.checked and rows[path].directory for path in select_deleted):
                 self.set_checked(self.checked)
-        self.run(_("Reading changes…"), load, display)
+        self.run(_("Reading changes…"), load, display, on_error=failed, poll_progress=self.scan_notice.poll)
 
     def render_rows(self):
         selected = self.tree.selection()
